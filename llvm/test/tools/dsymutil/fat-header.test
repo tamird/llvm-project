@@ -1,16 +1,18 @@
-REQUIRES: system-darwin,arm-registered-target,aarch64-registered-target
+REQUIRES: arm-registered-target,aarch64-registered-target
 
-RUN: dsymutil --linker classic -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat32.dSYM
-RUN: llvm-objdump -m --universal-headers %t.fat32.dSYM/Contents/Resources/DWARF/fat-test.arm.dylib | FileCheck %s -check-prefixes=FAT32
+RUN: dsymutil --linker classic -flat -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat32.dwarf
+RUN: llvm-objdump -m --universal-headers %t.fat32.dwarf | FileCheck %s -check-prefixes=FAT32
 
-RUN: dsymutil --linker parallel -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat32.dSYM
-RUN: llvm-objdump -m --universal-headers %t.fat32.dSYM/Contents/Resources/DWARF/fat-test.arm.dylib | FileCheck %s -check-prefixes=FAT32
+RUN: dsymutil --linker parallel -flat -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat32.dwarf
+RUN: llvm-objdump -m --universal-headers %t.fat32.dwarf | FileCheck %s -check-prefixes=FAT32
 
-RUN: dsymutil --linker classic -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat64.dSYM -fat64
-RUN: llvm-objdump -m --universal-headers %t.fat64.dSYM/Contents/Resources/DWARF/fat-test.arm.dylib | FileCheck %s -check-prefixes=FAT64
+RUN: dsymutil --linker classic -flat -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat64.dwarf -fat64
+RUN: llvm-objdump -m --universal-headers %t.fat64.dwarf | FileCheck %s -check-prefixes=FAT64
 
-RUN: dsymutil --linker parallel -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat64.dSYM -fat64
-RUN: llvm-objdump -m --universal-headers %t.fat64.dSYM/Contents/Resources/DWARF/fat-test.arm.dylib | FileCheck %s -check-prefixes=FAT64
+RUN: dsymutil --linker parallel -flat -oso-prepend-path %p %p/Inputs/fat-test.arm.dylib -o %t.fat64.dwarf -fat64
+RUN: llvm-objdump -m --universal-headers %t.fat64.dwarf | FileCheck %s -check-prefixes=FAT64
 
-FAT32: fat_magic FAT_MAGIC
+FAT32: fat_magic FAT_MAGIC{{$}}
+FAT32: align 2^5 (32)
 FAT64: fat_magic FAT_MAGIC_64
+FAT64: align 2^5 (32)
