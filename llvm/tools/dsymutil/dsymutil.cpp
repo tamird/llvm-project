@@ -869,7 +869,7 @@ int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
         (DebugMapPtrsOrErr->size() != 1 || Options.LinkOpts.Update);
 
     std::atomic_char AllOK(1);
-    SmallVector<MachOUtils::ArchAndFile, 4> TempFiles;
+    SmallVector<MachOUtils::SliceFile, 4> TempFiles;
 
     std::mutex ErrorHandlerMutex;
 
@@ -901,7 +901,7 @@ int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
 
         std::string OutputFile = OutputLocationOrErr->DWARFFile;
         if (NeedsTempFiles) {
-          TempFiles.emplace_back(Map->getTriple().getArchName().str());
+          TempFiles.emplace_back();
 
           auto E = TempFiles.back().createTempFile();
           if (E) {
@@ -911,9 +911,9 @@ int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
             return;
           }
 
-          MachOUtils::ArchAndFile &AF = TempFiles.back();
+          MachOUtils::SliceFile &AF = TempFiles.back();
           OS = std::make_shared<raw_fd_ostream>(AF.getFD(),
-                                                /*shouldClose*/ false);
+                                                /*shouldClose=*/true);
           OutputFile = AF.getPath();
         } else {
           std::error_code EC;
@@ -950,6 +950,13 @@ int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
       }
 
       ThreadPool.wait();
+      if (AllOK && NeedsTempFiles) {
+        if (auto E = MachOUtils::generateUniversalBinary(
+                TempFiles, OutputLocationOrErr->DWARFFile, Options.LinkOpts)) {
+          WithColor::error() << toString(std::move(E)) << '\n';
+          AllOK = false;
+        }
+      }
     });
 
     if (Crashed)
@@ -957,53 +964,6 @@ int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
 
     if (!AllOK || Crashed)
       return EXIT_FAILURE;
-
-    if (NeedsTempFiles) {
-      bool Fat64 = Options.LinkOpts.Fat64;
-      if (!Fat64) {
-        // Universal Mach-O files can't have an archicture slice that starts
-        // beyond the 4GB boundary. "lipo" can create a 64 bit universal
-        // header, but older tools may not support these files so we want to
-        // emit a warning if the file can't be encoded as a file with a 32 bit
-        // universal header. To detect this, we check the size of each
-        // architecture's skinny Mach-O file and add up the offsets. If they
-        // exceed 4GB, we emit a warning.
-
-        // First we compute the right offset where the first architecture will
-        // fit followin the 32 bit universal header. The 32 bit universal header
-        // starts with a uint32_t magic and a uint32_t number of architecture
-        // infos. Then it is followed by 5 uint32_t values for each
-        // architecture. So we set the start offset to the right value so we can
-        // calculate the exact offset that the first architecture slice can
-        // start at.
-        constexpr uint64_t MagicAndCountSize = 2 * 4;
-        constexpr uint64_t UniversalArchInfoSize = 5 * 4;
-        uint64_t FileOffset =
-            MagicAndCountSize + UniversalArchInfoSize * TempFiles.size();
-        for (const auto &File : TempFiles) {
-          ErrorOr<vfs::Status> stat =
-              Options.LinkOpts.VFS->status(File.getPath());
-          if (!stat)
-            break;
-          if (FileOffset > UINT32_MAX) {
-            Fat64 = true;
-            WithColor::warning() << formatv(
-                "the universal binary has a slice with a starting offset "
-                "({0:x}) that exceeds 4GB. To avoid producing an invalid "
-                "Mach-O file, a universal binary with a 64-bit header will be "
-                "generated, which may not be supported by older tools. Use the "
-                "-fat64 flag to force a 64-bit header and silence this "
-                "warning.",
-                FileOffset);
-          }
-          FileOffset += stat->getSize();
-        }
-      }
-      if (!MachOUtils::generateUniversalBinary(
-              TempFiles, OutputLocationOrErr->DWARFFile, Options.LinkOpts,
-              SDKPath, Fat64))
-        return EXIT_FAILURE;
-    }
 
     if (!Options.CodesignIdentity.empty()) {
       StringRef DWARFFile = OutputLocationOrErr->DWARFFile;

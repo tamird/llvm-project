@@ -18,6 +18,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/MachO.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
 #include <cstdint>
@@ -100,6 +101,14 @@ public:
 };
 
 enum class FatHeaderType { FatHeader, Fat64Header };
+
+struct SliceLayout {
+  uint64_t Size;
+  Align Alignment;
+};
+
+/// Return the narrowest header that can encode the slices in output order.
+LLVM_ABI FatHeaderType getMinimumFatHeaderType(ArrayRef<SliceLayout> Slices);
 
 LLVM_ABI Error
 writeUniversalBinary(ArrayRef<Slice> Slices, StringRef OutputFileName,

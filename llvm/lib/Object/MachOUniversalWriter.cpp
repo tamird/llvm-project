@@ -256,6 +256,18 @@ template <> struct FatArchTraits<MachO::fat_arch_64> {
 };
 const std::string FatArchTraits<MachO::fat_arch_64>::StructName = "fat_arch_64";
 
+FatHeaderType object::getMinimumFatHeaderType(ArrayRef<SliceLayout> Slices) {
+  uint64_t Offset =
+      sizeof(MachO::fat_header) + Slices.size() * sizeof(MachO::fat_arch);
+  for (const SliceLayout &Slice : Slices) {
+    Offset = alignTo(Offset, Slice.Alignment);
+    if (Offset > UINT32_MAX || Slice.Size > UINT32_MAX)
+      return FatHeaderType::Fat64Header;
+    Offset += Slice.Size;
+  }
+  return FatHeaderType::FatHeader;
+}
+
 template <typename FatArchTy>
 static Expected<SmallVector<FatArchTy, 2>>
 buildFatArchList(ArrayRef<Slice> Slices) {
@@ -363,10 +375,13 @@ Error object::writeUniversalBinary(ArrayRef<Slice> Slices,
   if (!Temp)
     return Temp.takeError();
   raw_fd_ostream Out(Temp->FD, false);
-  if (Error E = writeUniversalBinaryToStream(Slices, Out, HeaderType)) {
-    if (Error DiscardError = Temp->discard())
-      return joinErrors(std::move(E), std::move(DiscardError));
-    return E;
+  Error E = writeUniversalBinaryToStream(Slices, Out, HeaderType);
+  Out.flush();
+  if (std::error_code EC = Out.error()) {
+    Out.clear_error();
+    E = joinErrors(std::move(E), createFileError(OutputFileName, EC));
   }
+  if (E)
+    return joinErrors(std::move(E), Temp->discard());
   return Temp->keep(OutputFileName);
 }
