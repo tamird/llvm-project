@@ -43,10 +43,13 @@ public:
         : Verbose(Verbose), Warn(Warn) {}
     bool Verbose;
     bool Warn;
+    raw_ostream *Diagnostics = &errs();
   };
 
   BinaryHolder(IntrusiveRefCntPtr<vfs::FileSystem> VFS,
                BinaryHolder::Options Opts = {});
+
+  raw_ostream &diagnostics() const { return *Opts.Diagnostics; }
 
   // Forward declarations for friend declaration.
   class ObjectEntry;
