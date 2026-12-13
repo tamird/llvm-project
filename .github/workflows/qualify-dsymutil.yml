@@ -1,0 +1,94 @@
+name: Verify native macOS fixture with Linux dsymutil
+on:
+  push:
+    branches: [qualify/dsymutil-universal-output]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: qualified-tools
+          run-id: 49160062779
+          github-token: ${{ github.token }}
+      - name: Extract the native Mach-O executable and its relocatable debug objects
+        shell: bash
+        run: |
+          base64 --decode > qualified-macho.tar.gz <<'FIXTURE'
+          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
+          FIXTURE
+      - name: Link the macOS executable's dSYM on Linux with no commands in PATH
+        run: |
+          set -euo pipefail
+          mkdir tools artifacts
+          tar xf qualified-tools.tar.gz -C tools
+          tar xf qualified-macho.tar.gz -C artifacts
+          DSYMUTIL=$PWD/tools/dsymutil
+          DWARFDUMP=$PWD/tools/llvm-dwarfdump
+          cd artifacts
+          for linker in classic parallel; do
+            env PATH= "$DSYMUTIL" --linker "$linker" -oso-prepend-path "$PWD/objects" fixture -o "$linker.dSYM"
+            dwarf=$linker.dSYM/Contents/Resources/DWARF/fixture
+            "$DWARFDUMP" --uuid "$dwarf" | awk '{print toupper($2), tolower($3)}' | sort > "$linker.uuids"
+            diff -u uuids "$linker.uuids"
+            "$DWARFDUMP" --verify "$dwarf"
+            for arch in arm64 x86_64; do
+              "$DWARFDUMP" --debug-info --arch="$arch" "$dwarf" > "$linker.$arch.info"
+              grep -F "(\"qualified_$arch\")" "$linker.$arch.info"
+            done
+          done
+
