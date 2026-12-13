@@ -1,0 +1,225 @@
+name: Qualify universal dSYM output
+on:
+  push:
+    branches: [qualify/dsymutil-universal-output]
+permissions:
+  contents: read
+jobs:
+  native-macho:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Compile, link and run the native slice of a universal Darwin executable
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir fixture stage stage/objects
+          cd fixture
+          cat > main.c <<'C'
+          #include <stdio.h>
+          #ifdef __arm64__
+          volatile int qualified_arm64 = 64;
+          #define MARKER qualified_arm64
+          #define EXPECTED 64
+          #else
+          volatile int qualified_x86_64 = 86;
+          #define MARKER qualified_x86_64
+          #define EXPECTED 86
+          #endif
+          int main(void) {
+            printf("%d\n", MARKER);
+            return MARKER != EXPECTED;
+          }
+          C
+          for arch in arm64 x86_64; do
+            xcrun clang -g -arch "$arch" -mmacosx-version-min=13 -c main.c -o "$arch.o"
+            xcrun clang -g -arch "$arch" -mmacosx-version-min=13 "$arch.o" -o "$arch.exe"
+          done
+          xcrun lipo -create arm64.exe x86_64.exe -output ../stage/fixture
+          case "$(uname -m)" in arm64) expected=64;; x86_64) expected=86;; *) exit 1;; esac
+          actual=$(../stage/fixture)
+          test "$actual" = "$expected"
+          echo "Executed $(uname -m) slice, returned $actual"
+          prefix=../stage/objects$(pwd -P)
+          mkdir -p "$prefix"
+          cp -p arm64.o x86_64.o "$prefix"
+          xcrun dwarfdump --uuid ../stage/fixture | awk '{print toupper($2), tolower($3)}' | sort > ../stage/uuids
+          test "$(wc -l < ../stage/uuids)" -eq 2
+          cat ../stage/uuids
+          tar -C ../stage -czf ../qualified-macho.tar.gz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-macho
+          path: qualified-macho.tar.gz
+  macho:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Build a universal Darwin fixture with an SDK-free clang and ld64.lld
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 llvm-18 lld-18
+          mkdir fixture stage stage/objects
+          cd fixture
+          cat > main.c <<'C'
+          #ifdef __arm64__
+          volatile int qualified_arm64 = 64;
+          int main(void) { return qualified_arm64; }
+          #else
+          volatile int qualified_x86_64 = 86;
+          int main(void) { return qualified_x86_64; }
+          #endif
+          C
+          for arch in arm64 x86_64; do
+            clang-18 -target "$arch-apple-macos13" -g -c main.c -o "$arch.o"
+            ld64.lld-18 -arch "$arch" -platform_version macos 13.0 13.0 -e _main "$arch.o" -o "$arch.exe"
+          done
+          llvm-lipo-18 -create arm64.exe x86_64.exe -output ../stage/fixture
+          prefix=../stage/objects$(pwd -P)
+          mkdir -p "$prefix"
+          cp -p *.o "$prefix"
+          llvm-dwarfdump-18 --uuid ../stage/fixture | awk '{print toupper($2), tolower($3)}' | sort > ../stage/uuids
+          test "$(wc -l < ../stage/uuids)" -eq 2
+          cat ../stage/uuids
+          tar -C ../stage -czf ../qualified-macho.tar.gz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qualified-macho
+          path: qualified-macho.tar.gz
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Configure LLVM targets exercised by the fixtures
+        run: |
+          sed -i 's/^llvm_configure(name = "llvm-project")$/llvm_configure(name = "llvm-project", targets = ["X86", "ARM", "AArch64"])/' utils/bazel/MODULE.bazel
+          grep -F 'targets = ["X86", "ARM", "AArch64"]' utils/bazel/MODULE.bazel
+      - name: Register the upstream lit fixtures and fresh Darwin executable
+        run: |
+          cd utils/bazel/llvm-project-overlay/llvm
+          sed -i '1i load("@rules_shell//shell:sh_test.bzl", "sh_test")' BUILD.bazel
+          cat >> BUILD.bazel <<'BUILD'
+          sh_test(
+              name = "qualify_universal_dsym",
+              srcs = ["qualify.sh"],
+              args = [
+                  "$(rootpath :dsymutil)",
+                  "$(rootpath :lit)",
+                  "$(rootpath :FileCheck)",
+                  "$(rootpath :llvm-objdump)",
+                  "$(rootpath test/tools/dsymutil/fat-header.test)",
+                  "$(rootpath :llvm-dwarfdump)",
+              ],
+              data = [":dsymutil", ":lit", ":FileCheck", ":llvm-objdump", ":llvm-dwarfdump"] + glob(["test/tools/dsymutil/**"]),
+          )
+          BUILD
+          cat > qualify.sh <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          work=$TEST_TMPDIR/fixtures
+          mkdir -p "$work/AArch64"
+          lit=$(realpath "$2")
+          export DSYMUTIL=$(realpath "$1") FILECHECK=$(realpath "$3") OBJDUMP=$(realpath "$4") DWARFDUMP=$(realpath "$6")
+          base=$(dirname "$5")
+          ln -s "$(realpath "$base/Inputs")" "$work/Inputs"
+          cp "$base/fat-header.test" "$base/fat-binary-output.test" "$work"
+          cp "$base/AArch64/fat-arch-name.test" "$work/AArch64"
+          cat > "$work/lit.cfg.py" <<'PY'
+          import os
+          import lit.formats
+          config.name = 'dsymutil'
+          config.test_format = lit.formats.ShTest()
+          config.suffixes = ['.test']
+          config.excludes = ['Inputs']
+          config.available_features.update(['arm-registered-target', 'aarch64-registered-target', 'x86-registered-target'])
+          config.substitutions.extend([(r'\bdsymutil(?= )', '/usr/bin/env PATH=/nonexistent ' + os.environ['DSYMUTIL']), ('llvm-objdump', os.environ['OBJDUMP']), ('llvm-dwarfdump', os.environ['DWARFDUMP']), ('FileCheck', os.environ['FILECHECK'])])
+          PY
+          "$lit" -av "$work"
+          SH
+          chmod +x qualify.sh
+      - name: Build dsymutil and test the CLI and the typed API
+        working-directory: utils/bazel
+        run: bazel test --config=generic_clang --repo_env=CC=/usr/bin/clang --repo_env=CXX=/usr/bin/clang++ --linkopt=-fuse-ld=lld --test_output=errors @llvm-project//llvm:qualify_universal_dsym @llvm-project//llvm/unittests:dsymutil_tests
+      - name: Package the two tested LLVM executables
+        working-directory: utils/bazel
+        run: |
+          set -euo pipefail
+          mkdir qualified-tools
+          for tool in dsymutil llvm-dwarfdump; do
+            target="@llvm-project//llvm:$tool"
+            binary=$(bazel cquery --config=generic_clang --repo_env=CC=/usr/bin/clang --repo_env=CXX=/usr/bin/clang++ --linkopt=-fuse-ld=lld --output=files "$target")
+            strip -o "qualified-tools/$tool" "$binary"
+          done
+          (cd qualified-tools && ./dsymutil --version && ./llvm-dwarfdump --version)
+          tar -C qualified-tools -czf qualified-tools.tar.gz .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qualified-tools
+          path: utils/bazel/qualified-tools.tar.gz
+  cross-platform:
+    needs: [macho, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: qualified-macho
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: qualified-tools
+      - name: Link the macOS executable's dSYM on Linux with no commands in PATH
+        run: |
+          set -euo pipefail
+          mkdir tools artifacts
+          tar xf qualified-tools.tar.gz -C tools
+          tar xf qualified-macho.tar.gz -C artifacts
+          DSYMUTIL=$PWD/tools/dsymutil
+          DWARFDUMP=$PWD/tools/llvm-dwarfdump
+          cd artifacts
+          for linker in classic parallel; do
+            env PATH= "$DSYMUTIL" --linker "$linker" -oso-prepend-path "$PWD/objects" fixture -o "$linker.dSYM"
+            dwarf=$linker.dSYM/Contents/Resources/DWARF/fixture
+            "$DWARFDUMP" --uuid "$dwarf" | awk '{print toupper($2), tolower($3)}' | sort > "$linker.uuids"
+            diff -u uuids "$linker.uuids"
+            "$DWARFDUMP" --verify "$dwarf"
+            for arch in arm64 x86_64; do
+              "$DWARFDUMP" --debug-info --arch="$arch" "$dwarf" > "$linker.$arch.info"
+              grep -F "(\"qualified_$arch\")" "$linker.$arch.info"
+            done
+          done
+
+  native-cross-platform:
+    needs: [native-macho, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: native-macho
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: qualified-tools
+      - name: Link the macOS executable's dSYM on Linux with no commands in PATH
+        run: |
+          set -euo pipefail
+          mkdir tools artifacts
+          tar xf qualified-tools.tar.gz -C tools
+          tar xf qualified-macho.tar.gz -C artifacts
+          DSYMUTIL=$PWD/tools/dsymutil
+          DWARFDUMP=$PWD/tools/llvm-dwarfdump
+          cd artifacts
+          for linker in classic parallel; do
+            env PATH= "$DSYMUTIL" --linker "$linker" -oso-prepend-path "$PWD/objects" fixture -o "$linker.dSYM"
+            dwarf=$linker.dSYM/Contents/Resources/DWARF/fixture
+            "$DWARFDUMP" --uuid "$dwarf" | awk '{print toupper($2), tolower($3)}' | sort > "$linker.uuids"
+            diff -u uuids "$linker.uuids"
+            "$DWARFDUMP" --verify "$dwarf"
+            for arch in arm64 x86_64; do
+              "$DWARFDUMP" --debug-info --arch="$arch" "$dwarf" > "$linker.$arch.info"
+              grep -F "(\"qualified_$arch\")" "$linker.$arch.info"
+            done
+          done
