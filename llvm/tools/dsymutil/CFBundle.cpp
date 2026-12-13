@@ -144,14 +144,14 @@ void CFBundle::SetFromPath(StringRef Path) {
 
 /// On Darwin, try and find the original executable's Info.plist to extract
 /// information about the bundle. Return default values on other platforms.
-CFBundleInfo getBundleInfo(StringRef ExePath) {
+CFBundleInfo getBundleInfo(StringRef ExePath, raw_ostream &Diagnostics) {
   CFBundleInfo BundleInfo;
 
 #ifdef __APPLE__
   auto PrintError = [&](CFTypeID TypeID) {
     CFString TypeIDCFStr(::CFCopyTypeIDDescription(TypeID));
     std::string TypeIDStr;
-    errs() << "The Info.plist key \"CFBundleShortVersionString\" is"
+    Diagnostics << "The Info.plist key \"CFBundleShortVersionString\" is"
            << "a " << TypeIDCFStr.UTF8(TypeIDStr)
            << ", but it should be a string in: " << ExePath << ".\n";
   };

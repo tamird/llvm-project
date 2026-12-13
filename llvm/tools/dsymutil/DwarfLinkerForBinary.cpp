@@ -86,7 +86,7 @@ using namespace dwarf_linker;
 
 namespace dsymutil {
 
-static void dumpDIE(const DWARFDie *DIE, bool Verbose) {
+static void dumpDIE(const DWARFDie *DIE, bool Verbose, raw_ostream &OS) {
   if (!DIE || !Verbose)
     return;
 
@@ -94,8 +94,8 @@ static void dumpDIE(const DWARFDie *DIE, bool Verbose) {
   DumpOpts.ChildRecurseDepth = 0;
   DumpOpts.Verbose = Verbose;
 
-  WithColor::note() << "    in DIE:\n";
-  DIE->dump(errs(), 6 /* Indent */, DumpOpts);
+  WithColor::note(OS) << "    in DIE:\n";
+  DIE->dump(OS, 6 /* Indent */, DumpOpts);
 }
 
 /// Report a warning to the user, optionally including information about a
@@ -104,8 +104,8 @@ void DwarfLinkerForBinary::reportWarning(Twine Warning, Twine Context,
                                          const DWARFDie *DIE) const {
   // FIXME: implement warning logging which does not block other threads.
   if (ErrorHandlerMutex.try_lock()) {
-    warn(Warning, Context);
-    dumpDIE(DIE, Options.Verbose);
+    warn(*Options.Diagnostics, Warning, Context);
+    dumpDIE(DIE, Options.Verbose, *Options.Diagnostics);
     ErrorHandlerMutex.unlock();
   }
 }
@@ -114,8 +114,8 @@ void DwarfLinkerForBinary::reportError(Twine Error, Twine Context,
                                        const DWARFDie *DIE) const {
   // FIXME: implement error logging which does not block other threads.
   if (ErrorHandlerMutex.try_lock()) {
-    error(Error, Context);
-    dumpDIE(DIE, Options.Verbose);
+    error(*Options.Diagnostics, Error, Context);
+    dumpDIE(DIE, Options.Verbose, *Options.Diagnostics);
     ErrorHandlerMutex.unlock();
   }
 }
@@ -811,8 +811,8 @@ bool DwarfLinkerForBinary::linkImpl(
       [&](const DWARFFile &File, llvm::StringRef Output) {
         std::lock_guard<std::mutex> Guard(ErrorHandlerMutex);
         if (Options.Verbose)
-          errs() << Output;
-        warn("input verification failed", File.FileName);
+          *Options.Diagnostics << Output;
+        warn(*Options.Diagnostics, "input verification failed", File.FileName);
         HasVerificationErrors = true;
       });
   auto Loader = [&](StringRef ContainerName,
@@ -839,7 +839,7 @@ bool DwarfLinkerForBinary::linkImpl(
           // adventurous dsymutil would invoke clang to rebuild the module
           // now.
           if (!ModuleCacheHintDisplayed) {
-            WithColor::note()
+            WithColor::note(*Options.Diagnostics)
                 << "The clang module cache may have expired since "
                    "this object file was built. Rebuilding the "
                    "object file will rebuild the module cache.\n";
@@ -852,7 +852,7 @@ bool DwarfLinkerForBinary::linkImpl(
           // to discourage module debugging for convenience libraries within
           // a project though.
           if (!ArchiveHintDisplayed) {
-            WithColor::note()
+            WithColor::note(*Options.Diagnostics)
                 << "Linking a static library that was built with "
                    "-gmodules, but the module cache was not found.  "
                    "Redistributable static libraries should never be "
@@ -940,7 +940,7 @@ bool DwarfLinkerForBinary::linkImpl(
         else {
           OS << CASConfigs;
           if (Error E = finishOutput(OS, CASConfigsPath))
-            return error(toString(std::move(E)));
+            return error(*Options.Diagnostics, toString(std::move(E)));
         }
       }
     }
@@ -993,7 +993,7 @@ bool DwarfLinkerForBinary::linkImpl(
         if (Obj->getTimestamp() != sys::TimePoint<>() &&
             ModificationTime != Obj->getTimestamp()) {
           // Not using the helper here as we can easily stream TimePoint<>.
-          WithColor::warning()
+          WithColor::warning(*Options.Diagnostics)
               << File << ": timestamp mismatch between swift interface file ("
               << sys::TimePoint<>(ModificationTime) << ") and debug map ("
               << sys::TimePoint<>(Obj->getTimestamp()) << ")\n";
@@ -1030,36 +1030,36 @@ bool DwarfLinkerForBinary::linkImpl(
     MaxDWARFVersion = 3;
 
   if (Error E = GeneralLinker->setTargetDWARFVersion(MaxDWARFVersion))
-    return error(toString(std::move(E)));
+    return error(*Options.Diagnostics, toString(std::move(E)));
 
   setAcceleratorTables<Linker>(*GeneralLinker, Options.TheAccelTableKind,
                                MaxDWARFVersion);
 
   // link debug info for loaded object files.
   if (Error E = GeneralLinker->link())
-    return error(toString(std::move(E)));
+    return error(*Options.Diagnostics, toString(std::move(E)));
 
   StringRef ArchName = Map.getTriple().getArchName();
   if (Error E = emitRemarks(Options, Map.getBinaryPath(), ArchName, RL))
-    return error(toString(std::move(E)));
+    return error(*Options.Diagnostics, toString(std::move(E)));
 
   if (Error E = PL.emit(Map.getTriple()))
-    return error(toString(std::move(E)));
+    return error(*Options.Diagnostics, toString(std::move(E)));
 
   if (Options.NoOutput)
     return true;
 
   if (Error E = emitRelocations(Map, ObjectsForLinking))
-    return error(toString(std::move(E)));
+    return error(*Options.Diagnostics, toString(std::move(E)));
 
   if (Options.ResourceDir && !ParseableSwiftInterfaces.empty()) {
     StringRef ArchName = Triple::getArchTypeName(Map.getTriple().getArch());
     if (auto E = copySwiftInterfaces(ArchName))
-      return error(toString(std::move(E)));
+      return error(*Options.Diagnostics, toString(std::move(E)));
   }
 
   if (auto E = copyEmbeddedResources())
-    return error(toString(std::move(E)));
+    return error(*Options.Diagnostics, toString(std::move(E)));
 
   auto MapTriple = Map.getTriple();
   if ((MapTriple.isOSDarwin() || MapTriple.isOSBinFormatMachO()) &&
@@ -1067,7 +1067,7 @@ bool DwarfLinkerForBinary::linkImpl(
       ObjectType == Linker::OutputFileType::Object)
     return MachOUtils::generateDsymCompanion(
         Options.VFS, Map, *Streamer->getAsmPrinter().OutStreamer, OutFile,
-        RelocationsToApply, Options.AllowSectionHeaderOffsetOverflow);
+        RelocationsToApply, Options.AllowSectionHeaderOffsetOverflow, *Options.Diagnostics);
 
   Streamer->finish();
   return true;

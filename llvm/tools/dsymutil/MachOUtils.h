@@ -44,7 +44,7 @@ bool generateDsymCompanion(
     MCStreamer &MS, raw_fd_ostream &OutFile,
     const std::vector<MachOUtils::DwarfRelocationApplicationInfo>
         &RelocationsToApply,
-    bool AllowSectionHeaderOffsetOverflow);
+    bool AllowSectionHeaderOffsetOverflow, raw_ostream &Diagnostics);
 
 std::string getArchName(StringRef Arch);
 } // namespace MachOUtils

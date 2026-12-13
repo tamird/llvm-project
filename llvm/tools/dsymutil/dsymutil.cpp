@@ -460,7 +460,7 @@ static Expected<DsymutilOptions> getOptions(opt::InputArgList &Args) {
 }
 
 static Error createPlistFile(StringRef Bin, StringRef BundleRoot,
-                             StringRef Toolchain) {
+                             StringRef Toolchain, raw_ostream &Diagnostics) {
   // Create plist file to write to.
   SmallString<128> InfoPlist(BundleRoot);
   sys::path::append(InfoPlist, "Contents/Info.plist");
@@ -470,7 +470,7 @@ static Error createPlistFile(StringRef Bin, StringRef BundleRoot,
     return make_error<StringError>(
         "cannot create Plist: " + toString(errorCodeToError(EC)), EC);
 
-  CFBundleInfo BI = getBundleInfo(Bin);
+  CFBundleInfo BI = getBundleInfo(Bin, Diagnostics);
 
   if (BI.IDStr.empty()) {
     StringRef BundleID = *sys::path::rbegin(BundleRoot);
@@ -535,14 +535,15 @@ static Error createBundleDir(StringRef BundleBase) {
   return Error::success();
 }
 
-static bool verifyOutput(StringRef OutputFile, StringRef Arch,
-                         DsymutilOptions Options, std::mutex &Mutex) {
+static bool verifyOutput(StringRef OutputFile, StringRef Arch, DsymutilOptions Options,
+                         std::mutex &Mutex) {
 
   if (OutputFile == "-") {
     if (!Options.LinkOpts.Quiet) {
       std::lock_guard<std::mutex> Guard(Mutex);
-      WithColor::warning() << "verification skipped for " << Arch
-                           << " because writing to stdout.\n";
+      WithColor::warning(*Options.LinkOpts.Diagnostics)
+          << "verification skipped for " << Arch
+          << " because writing to stdout.\n";
     }
     return true;
   }
@@ -550,8 +551,9 @@ static bool verifyOutput(StringRef OutputFile, StringRef Arch,
   if (Options.LinkOpts.NoOutput) {
     if (!Options.LinkOpts.Quiet) {
       std::lock_guard<std::mutex> Guard(Mutex);
-      WithColor::warning() << "verification skipped for " << Arch
-                           << " because --no-output was passed.\n";
+      WithColor::warning(*Options.LinkOpts.Diagnostics)
+          << "verification skipped for " << Arch
+          << " because --no-output was passed.\n";
     }
     return true;
   }
@@ -559,7 +561,8 @@ static bool verifyOutput(StringRef OutputFile, StringRef Arch,
   Expected<OwningBinary<Binary>> BinOrErr = createBinary(OutputFile);
   if (!BinOrErr) {
     std::lock_guard<std::mutex> Guard(Mutex);
-    WithColor::error() << OutputFile << ": " << toString(BinOrErr.takeError());
+    WithColor::error(*Options.LinkOpts.Diagnostics)
+        << OutputFile << ": " << toString(BinOrErr.takeError());
     return false;
   }
 
@@ -569,16 +572,18 @@ static bool verifyOutput(StringRef OutputFile, StringRef Arch,
     if (DICtx->getMaxVersion() > 5) {
       if (!Options.LinkOpts.Quiet) {
         std::lock_guard<std::mutex> Guard(Mutex);
-        WithColor::warning() << "verification skipped for " << Arch
-                             << " because DWARF standard greater than v5 is "
-                                "not supported yet.\n";
+        WithColor::warning(*Options.LinkOpts.Diagnostics)
+            << "verification skipped for " << Arch
+            << " because DWARF standard greater than v5 is "
+               "not supported yet.\n";
       }
       return true;
     }
 
     if (Options.LinkOpts.Verbose) {
       std::lock_guard<std::mutex> Guard(Mutex);
-      errs() << "Verifying DWARF for architecture: " << Arch << "\n";
+      *Options.LinkOpts.Diagnostics
+          << "Verifying DWARF for architecture: " << Arch << "\n";
     }
 
     std::string Buffer;
@@ -588,8 +593,9 @@ static bool verifyOutput(StringRef OutputFile, StringRef Arch,
     bool success = DICtx->verify(OS, DumpOpts.noImplicitRecursion());
     if (!success) {
       std::lock_guard<std::mutex> Guard(Mutex);
-      errs() << OS.str();
-      WithColor::error() << "output verification failed for " << Arch << '\n';
+      *Options.LinkOpts.Diagnostics << OS.str();
+      WithColor::error(*Options.LinkOpts.Diagnostics)
+          << "output verification failed for " << Arch << '\n';
     }
     return success;
   }
@@ -609,8 +615,8 @@ struct OutputLocation {
 };
 } // namespace
 
-static Expected<OutputLocation>
-getOutputFileName(StringRef InputFile, const DsymutilOptions &Options) {
+static Expected<OutputLocation> getOutputFileName(StringRef InputFile,
+                                                  const DsymutilOptions &Options) {
   if (Options.OutputFile == "-")
     return OutputLocation(Options.OutputFile);
 
@@ -650,7 +656,8 @@ getOutputFileName(StringRef InputFile, const DsymutilOptions &Options) {
   if (!Options.LinkOpts.NoOutput) {
     if (auto E = createBundleDir(Path))
       return std::move(E);
-    if (auto E = createPlistFile(DwarfFile, Path, Options.Toolchain))
+    if (auto E = createPlistFile(DwarfFile, Path, Options.Toolchain,
+                                 *Options.LinkOpts.Diagnostics))
       return std::move(E);
   }
 
@@ -753,6 +760,7 @@ int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
     // Shared a single binary holder for all the link steps.
     BinaryHolder::Options BinOpts;
     BinOpts.Verbose = Options.LinkOpts.Verbose;
+    BinOpts.Diagnostics = Options.LinkOpts.Diagnostics;
     BinOpts.Warn = !Options.NoObjectTimestamp;
     BinaryHolder BinHolder(Options.LinkOpts.VFS, BinOpts);
 

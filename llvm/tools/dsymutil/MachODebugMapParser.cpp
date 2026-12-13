@@ -196,7 +196,7 @@ private:
   void Warning(const Twine &Msg, StringRef File = StringRef()) {
     assert(Result &&
            "The debug map must be initialized before calling this function");
-    WithColor::warning() << "("
+    WithColor::warning(BinHolder.diagnostics()) << "("
                          << MachOUtils::getArchName(
                                 Result->getTriple().getArchName())
                          << ") " << File << " " << Msg << "\n";
@@ -702,7 +702,7 @@ bool MachODebugMapParser::dumpStab() {
   auto ObjectEntry = BinHolder.getObjectEntry(BinaryPath);
   if (!ObjectEntry) {
     auto Err = ObjectEntry.takeError();
-    WithColor::error() << "cannot load '" << BinaryPath
+    WithColor::error(BinHolder.diagnostics()) << "cannot load '" << BinaryPath
                        << "': " << toString(std::move(Err)) << '\n';
     return false;
   }
@@ -710,7 +710,7 @@ bool MachODebugMapParser::dumpStab() {
   auto Objects = ObjectEntry->getObjectsAs<MachOObjectFile>();
   if (!Objects) {
     auto Err = Objects.takeError();
-    WithColor::error() << "cannot get '" << BinaryPath
+    WithColor::error(BinHolder.diagnostics()) << "cannot get '" << BinaryPath
                        << "' as MachO file: " << toString(std::move(Err))
                        << "\n";
     return false;
