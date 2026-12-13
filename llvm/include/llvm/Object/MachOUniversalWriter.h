@@ -101,6 +101,14 @@ public:
 
 enum class FatHeaderType { FatHeader, Fat64Header };
 
+struct SliceLayout {
+  uint64_t Size;
+  unsigned P2Alignment;
+};
+
+/// Return the narrowest header that can encode the slices in output order.
+LLVM_ABI FatHeaderType getMinimumFatHeaderType(ArrayRef<SliceLayout> Slices);
+
 LLVM_ABI Error
 writeUniversalBinary(ArrayRef<Slice> Slices, StringRef OutputFileName,
                      FatHeaderType FatHeader = FatHeaderType::FatHeader);
