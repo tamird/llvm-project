@@ -1,0 +1,57 @@
+name: Qualify universal dSYM output
+on:
+  push:
+    branches: [qualify/dsymutil-universal-output]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Configure LLVM targets exercised by the fixtures
+        run: |
+          sed -i 's/^llvm_configure(name = "llvm-project")$/llvm_configure(name = "llvm-project", targets = ["X86", "ARM", "AArch64"])/' utils/bazel/MODULE.bazel
+          grep -F 'targets = ["X86", "ARM", "AArch64"]' utils/bazel/MODULE.bazel
+      - name: Register the upstream lit fixtures in the Bazel overlay
+        run: |
+          cd utils/bazel/llvm-project-overlay/llvm
+          sed -i '1i load("@rules_shell//shell:sh_test.bzl", "sh_test")' BUILD.bazel
+          cat >> BUILD.bazel <<'BUILD'
+          sh_test(
+              name = "qualify_universal_dsym",
+              srcs = ["qualify.sh"],
+              args = ["$(rootpath :dsymutil)", "$(rootpath :lit)", "$(rootpath :FileCheck)", "$(rootpath :llvm-objdump)", "$(rootpath test/tools/dsymutil/fat-header.test)"],
+              data = [":dsymutil", ":lit", ":FileCheck", ":llvm-objdump"] + glob(["test/tools/dsymutil/**"]),
+          )
+          BUILD
+          cat > qualify.sh <<'SH'
+          #!/bin/bash
+          set -eu
+          work=$TEST_TMPDIR/fixtures
+          mkdir -p "$work/AArch64"
+          lit=$(realpath "$2")
+          export DSYMUTIL=$(realpath "$1") FILECHECK=$(realpath "$3") OBJDUMP=$(realpath "$4")
+          base=$(dirname "$5")
+          ln -s "$(realpath "$base/Inputs")" "$work/Inputs"
+          cp "$base/fat-header.test" "$base/fat-binary-output.test" "$work"
+          cp "$base/AArch64/fat-arch-name.test" "$work/AArch64"
+          cat > "$work/lit.cfg.py" <<'PY'
+          import os
+          import lit.formats
+          config.name = 'dsymutil'
+          config.test_format = lit.formats.ShTest(execute_external=True)
+          config.suffixes = ['.test']
+          config.excludes = ['Inputs']
+          config.available_features.update(['arm-registered-target', 'aarch64-registered-target', 'x86-registered-target'])
+          config.substitutions.extend([(r'\bdsymutil(?= )', '/usr/bin/env PATH=/nonexistent ' + os.environ['DSYMUTIL']), ('llvm-objdump', os.environ['OBJDUMP']), ('FileCheck', os.environ['FILECHECK'])])
+          PY
+          "$lit" -av "$work"
+          SH
+          chmod +x qualify.sh
+      - name: Build dsymutil and check classic and parallel DWARF linking
+        working-directory: utils/bazel
+        run: bazel test --config=generic_clang --repo_env=CC=/usr/bin/clang --repo_env=CXX=/usr/bin/clang++ --linkopt=-fuse-ld=lld --test_output=errors @llvm-project//llvm:qualify_universal_dsym @llvm-project//llvm/unittests:object_tests @llvm-project//llvm/unittests:dsymutil_tests
