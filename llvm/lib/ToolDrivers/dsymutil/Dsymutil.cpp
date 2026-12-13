@@ -10,6 +10,7 @@
 #include "CFBundle.h"
 #include "DebugMap.h"
 #include "DwarfLinkerForBinary.h"
+#include "llvm/ToolDrivers/dsymutil/Dsymutil.h"
 #include "LinkJob.h"
 #include "LinkUtils.h"
 #include "MachOUtils.h"
@@ -491,4 +492,44 @@ Error llvm::dsymutil::linkInput(StringRef InputFile, LinkJob &Options,
   }
 
   return Error::success();
+}
+
+namespace {
+class LockedStream final : public raw_ostream {
+  raw_ostream &Out;
+  mutable std::mutex Mutex;
+
+  void write_impl(const char *Ptr, size_t Size) override {
+    std::lock_guard<std::mutex> Guard(Mutex);
+    Out.write(Ptr, Size);
+  }
+  uint64_t current_pos() const override {
+    std::lock_guard<std::mutex> Guard(Mutex);
+    return Out.tell();
+  }
+
+public:
+  explicit LockedStream(raw_ostream &Out) : raw_ostream(true), Out(Out) {}
+};
+} // namespace
+
+Error llvm::dsymutil::linkDsymBundle(StringRef Input, StringRef Bundle,
+                                     raw_ostream &Diagnostics,
+                                     StringRef ObjectPrefix) {
+  if (Input.empty() || Input == "-" || Bundle == "-")
+    return createStringError("expected an input file and a bundle path");
+  LinkJob Options;
+  Options.LinkOpts.PrependPath = ObjectPrefix.str();
+  Options.OutputFile = Bundle.str();
+  Options.LinkOpts.Threads = 0;
+  Options.LinkOpts.VerifyInputDWARF =
+      flagIsSet(Options.Verify, DWARFVerify::Input);
+  LockedStream Messages(Diagnostics);
+  return linkInput(
+      Input, Options, Messages,
+      [](auto Work) {
+        Work();
+        return true;
+      },
+      [](StringRef) { return Error::success(); });
 }
