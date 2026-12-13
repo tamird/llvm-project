@@ -10,6 +10,7 @@
 // dsymutil.
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ToolDrivers/dsymutil/DsymutilDriver.h"
 #include "dsymutil.h"
 #include "BinaryHolder.h"
 #include "CFBundle.h"
@@ -38,7 +39,6 @@
 #include "llvm/Support/FileCollector.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
-#include "llvm/Support/LLVMDriver.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Program.h"
@@ -699,7 +699,7 @@ static Error codesignBundle(StringRef BundlePath, StringRef Identity,
   return Error::success();
 }
 
-int dsymutil_main(int argc, char **argv, const llvm::ToolContext &) {
+int llvm::dsymutil::dsymutilDriverMain(int argc, char **argv) {
   // Parse arguments.
   DsymutilOptTable T;
   unsigned MAI;

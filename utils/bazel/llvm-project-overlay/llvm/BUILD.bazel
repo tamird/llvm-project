@@ -4835,19 +4835,20 @@ cc_library(
 
 gentbl_cc_library(
     name = "DsymutilTableGen",
-    strip_include_prefix = "tools/dsymutil",
-    tbl_outs = {"tools/dsymutil/Options.inc": ["-gen-opt-parser-defs"]},
+    strip_include_prefix = "lib/ToolDrivers/dsymutil",
+    tbl_outs = {"lib/ToolDrivers/dsymutil/Options.inc": ["-gen-opt-parser-defs"]},
     tblgen = ":llvm-tblgen",
-    td_file = "tools/dsymutil/Options.td",
+    td_file = "lib/ToolDrivers/dsymutil/Options.td",
     deps = [":OptParserTdFiles"],
 )
 
 cc_library(
-    name = "dsymutil-lib",
+    name = "Dsymutil",
     srcs = glob([
-        "tools/dsymutil/*.cpp",
-        "tools/dsymutil/*.h",
+        "lib/ToolDrivers/dsymutil/*.cpp",
+        "lib/ToolDrivers/dsymutil/*.h",
     ]),
+    hdrs = glob(["include/llvm/ToolDrivers/dsymutil/*.h"]),
     copts = llvm_copts,
     linkopts = select({
         "@platforms//os:macos": [
@@ -4879,6 +4880,13 @@ cc_library(
         ":config",
         ":remark_linker",
     ],
+)
+
+cc_library(
+    name = "dsymutil-lib",
+    srcs = ["tools/dsymutil/Driver.cpp"],
+    copts = llvm_copts,
+    deps = [":Dsymutil"],
 )
 
 llvm_driver_cc_binary(
