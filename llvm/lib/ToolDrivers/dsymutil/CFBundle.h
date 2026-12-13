@@ -10,6 +10,7 @@
 #define LLVM_TOOLS_DSYMUTIL_CFBUNDLE_H
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/raw_ostream.h"
 #include <string>
 
 namespace llvm {
@@ -22,7 +23,7 @@ struct CFBundleInfo {
   bool OmitShortVersion() const { return ShortVersionStr.empty(); }
 };
 
-CFBundleInfo getBundleInfo(llvm::StringRef ExePath);
+CFBundleInfo getBundleInfo(llvm::StringRef ExePath, raw_ostream &Diagnostics);
 
 } // end namespace dsymutil
 } // end namespace llvm
