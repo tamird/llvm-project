@@ -34,5 +34,4 @@ add_llvm_component_library(LLVMDsymutil
 
 if(APPLE)
   target_link_libraries(LLVMDsymutil PRIVATE "-framework CoreFoundation")
-  set_property(TARGET LLVMDsymutil PROPERTY LLVM_SYSTEM_LIBS "-framework CoreFoundation")
 endif()

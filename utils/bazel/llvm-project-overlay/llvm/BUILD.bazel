@@ -5899,6 +5899,7 @@ cc_library(
         ":DsymutilTableGen",
         ":Object",
         ":Option",
+        ":Remarks",
         ":Support",
     ],
 )

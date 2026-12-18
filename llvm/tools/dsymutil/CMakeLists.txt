@@ -9,6 +9,7 @@ set(LLVM_LINK_COMPONENTS
   Dsymutil
   Object
   Option
+  Remarks
   Support
   )
 
