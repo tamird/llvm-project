@@ -76,7 +76,10 @@ target triple = "bpfel"
 !18 = !DICompositeType(tag: DW_TAG_structure_type, name: "Second", scope: !4, file: !5, size: 96, align: 32, flags: DIFlagPublic, elements: !19, templateParams: !16, identifier: "a2094b1381f3082d504fbd0903aa7c06")
 !19 = !{!20}
 !20 = !DIDerivedType(tag: DW_TAG_member, name: "__0", scope: !18, file: !5, baseType: !13, size: 32, align: 32, offset: 32, flags: DIFlagPublic)
-!21 = !DIDerivedType(tag: DW_TAG_member, scope: !4, file: !5, baseType: !13, size: 32, align: 32, flags: DIFlagArtificial)
+; Wrap the discriminator in an atomic qualifier. It still refers to the
+; underlying integer in BTF, just like an ordinary member.
+!30 = !DIDerivedType(tag: DW_TAG_atomic_type, baseType: !13, size: 32, align: 32)
+!21 = !DIDerivedType(tag: DW_TAG_member, scope: !4, file: !5, baseType: !30, size: 32, align: 32, flags: DIFlagArtificial)
 !22 = !{i32 8, !"PIC Level", i32 2}
 !23 = !{i32 7, !"PIE Level", i32 2}
 !24 = !{i32 7, !"Dwarf Version", i32 4}

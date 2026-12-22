@@ -20,8 +20,11 @@
 #include "llvm/CodeGen/DebugHandlerBase.h"
 #include "llvm/DebugInfo/BTF/BTF.h"
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
+#include <variant>
 
 namespace llvm {
 
@@ -48,7 +51,6 @@ public:
   BTFTypeBase() : IsCompleted(false) {}
   virtual ~BTFTypeBase() = default;
   void setId(uint32_t Id) { this->Id = Id; }
-  uint32_t getId() { return Id; }
   uint32_t roundupToBytes(uint32_t NumBits) { return (NumBits + 7) >> 3; }
   /// Get the size of this BTF type entry.
   virtual uint32_t getSize() { return BTF::CommonTypeSize; }
@@ -60,18 +62,19 @@ public:
   virtual void emitType(MCStreamer &OS);
 };
 
-/// Handle several derived types include pointer, const,
-/// volatile, typedef and restrict.
+/// A reference to an existing record (including ID zero for void) or a
+/// debug type whose record will be available when the type is completed.
+using BTFTypeRef = std::variant<uint32_t, std::reference_wrapper<const DIType>>;
+
+/// Handle pointer, const, volatile, typedef and restrict.
 class BTFTypeDerived : public BTFTypeBase {
-  const DIDerivedType *DTy;
-  bool NeedsFixup;
   StringRef Name;
+  // Only pointees awaiting a definition or forward declaration lack a base.
+  std::optional<BTFTypeRef> Base;
 
 public:
-  BTFTypeDerived(const DIDerivedType *Ty, unsigned Tag, bool NeedsFixup);
-  BTFTypeDerived(unsigned NextTypeId, unsigned Tag, StringRef Name);
+  BTFTypeDerived(const DIDerivedType &Ty, std::optional<BTFTypeRef> Base);
   void completeType(BTFDebug &BDebug) override;
-  void emitType(MCStreamer &OS) override;
   void setPointeeType(uint32_t PointeeType);
 };
 
@@ -100,11 +103,11 @@ public:
 
 /// Handle enumerate type.
 class BTFTypeEnum : public BTFTypeBase {
-  const DICompositeType *ETy;
+  const DICompositeType &ETy;
   std::vector<struct BTF::BTFEnum> EnumValues;
 
 public:
-  BTFTypeEnum(const DICompositeType *ETy, uint32_t NumValues, bool IsSigned);
+  BTFTypeEnum(const DICompositeType &ETy, bool IsSigned);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + EnumValues.size() * BTF::BTFEnumSize;
   }
@@ -125,37 +128,36 @@ public:
 
 /// Handle struct/union type.
 class BTFTypeStruct : public BTFTypeBase {
-  const DICompositeType *STy;
+  const DICompositeType &STy;
   std::vector<const DINode *> Elements;
   bool HasBitField;
   std::vector<struct BTF::BTFMember> Members;
 
 public:
-  BTFTypeStruct(const DICompositeType *STy, ArrayRef<const DINode *> Elements,
-                bool IsStruct, bool HasBitField, uint32_t NumMembers);
+  BTFTypeStruct(const DICompositeType &STy, ArrayRef<const DINode *> Elements,
+                bool HasBitField);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + Members.size() * BTF::BTFMemberSize;
   }
   void completeType(BTFDebug &BDebug) override;
   void emitType(MCStreamer &OS) override;
-  std::string getName();
 };
 
 /// Handle function pointer.
 class BTFTypeFuncProto : public BTFTypeBase {
-  const DISubroutineType *STy;
+  const DISubroutineType &STy;
   SmallDenseMap<uint32_t, StringRef> FuncArgNames;
-  SmallVector<uint32_t, 8> AliveParamIndices;
-  bool UseFilteredParams = false;
+  // An empty selection means all parameters were removed. No selection
+  // means the full source prototype.
+  std::optional<SmallVector<uint32_t, 8>> AliveParamIndices;
   std::vector<struct BTF::BTFParam> Parameters;
-  bool VoidReturn = false;
+  bool VoidReturn;
 
 public:
-  BTFTypeFuncProto(const DISubroutineType *STy, uint32_t NumParams,
-                   const SmallDenseMap<uint32_t, StringRef> &FuncArgNames,
-                   bool UseFilteredParams = false,
-                   ArrayRef<uint32_t> AliveParamIndices = {},
-                   bool VoidReturn = false);
+  BTFTypeFuncProto(
+      const DISubroutineType &STy,
+      const SmallDenseMap<uint32_t, StringRef> &FuncArgNames, bool VoidReturn,
+      std::optional<SmallVector<uint32_t, 8>> AliveParamIndices = std::nullopt);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + Parameters.size() * BTF::BTFParamSize;
   }
@@ -228,11 +230,11 @@ public:
 
 /// Handle 64-bit enumerate type.
 class BTFTypeEnum64 : public BTFTypeBase {
-  const DICompositeType *ETy;
+  const DICompositeType &ETy;
   std::vector<struct BTF::BTFEnum64> EnumValues;
 
 public:
-  BTFTypeEnum64(const DICompositeType *ETy, uint32_t NumValues, bool IsSigned);
+  BTFTypeEnum64(const DICompositeType &ETy, bool IsSigned);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + EnumValues.size() * BTF::BTFEnum64Size;
   }
@@ -241,12 +243,11 @@ public:
 };
 
 class BTFTypeTypeTag : public BTFTypeBase {
-  const DIDerivedType *DTy;
+  BTFTypeRef Base;
   StringRef Tag;
 
 public:
-  BTFTypeTypeTag(uint32_t NextTypeId, StringRef Tag);
-  BTFTypeTypeTag(const DIDerivedType *DTy, StringRef Tag);
+  BTFTypeTypeTag(BTFTypeRef Base, StringRef Tag);
   void completeType(BTFDebug &BDebug) override;
 };
 
@@ -303,52 +304,52 @@ class BTFDebug : public DebugHandlerBase {
   bool MapDefNotCollected;
   BTFStringTable StringTable;
   std::vector<std::unique_ptr<BTFTypeBase>> TypeEntries;
-  DenseMap<const DIType *, uint32_t> DIToIdMap;
+  // Absent types are unvisited. A diagnosed type has no ID. Only records
+  // have IDs here; void has no debug node and never enters the map.
+  DenseMap<const DIType *, std::optional<uint32_t>> DIToIdMap;
   std::map<uint32_t, std::vector<BTFFuncInfo>> FuncInfoTable;
   std::map<uint32_t, std::vector<BTFLineInfo>> LineInfoTable;
   std::map<uint32_t, std::vector<BTFFieldReloc>> FieldRelocTable;
   StringMap<std::vector<std::string>> FileContent;
   std::map<std::string, std::unique_ptr<BTFKindDataSec>, std::less<>>
       DataSecEntries;
-  std::vector<BTFTypeStruct *> StructTypes;
+  StringMap<uint32_t> StructTypeIds;
   std::map<const GlobalVariable *, std::pair<int64_t, uint32_t>> PatchImms;
-  std::map<const DICompositeType *,
-           std::vector<std::pair<const DIDerivedType *, BTFTypeDerived *>>>
+  struct PointeeFixup {
+    const DIDerivedType &Type;
+    BTFTypeDerived &Record;
+  };
+  std::map<const DICompositeType *, std::vector<PointeeFixup>>
       FixupDerivedTypes;
   std::set<const Function *>ProtoFunctions;
 
   /// Add types to TypeEntries.
   /// @{
   /// Add types to TypeEntries and DIToIdMap.
-  uint32_t addType(std::unique_ptr<BTFTypeBase> TypeEntry, const DIType *Ty);
+  uint32_t addType(std::unique_ptr<BTFTypeBase> TypeEntry, const DIType &Ty);
   /// Add types to TypeEntries only and return type id.
   uint32_t addType(std::unique_ptr<BTFTypeBase> TypeEntry);
   /// @}
 
   /// IR type visiting functions.
   /// @{
-  void visitTypeEntry(const DIType *Ty);
-  void visitTypeEntry(const DIType *Ty, uint32_t &TypeId, bool CheckPointer,
-                      bool SeenPointer);
-  void visitBasicType(const DIBasicType *BTy, uint32_t &TypeId);
-  void
-  visitSubroutineType(const DISubroutineType *STy, bool ForSubprog,
+  enum class Traversal { Full, Member, BehindPointer };
+  static Traversal getBaseTraversal(const DIDerivedType &Ty, Traversal Mode);
+  uint32_t visitTypeEntry(const DIType *Ty, Traversal Mode = Traversal::Full);
+  std::optional<uint32_t> visitBasicType(const DIBasicType &BTy);
+  std::optional<uint32_t>
+  visitSubroutineType(const DISubroutineType &STy, bool ForSubprog,
                       const SmallDenseMap<uint32_t, StringRef> &FuncArgNames,
-                      uint32_t &TypeId, bool VoidReturn = false);
-  void visitFwdDeclType(const DICompositeType *CTy, bool IsUnion,
-                        uint32_t &TypeId);
-  void visitCompositeType(const DICompositeType *CTy, uint32_t &TypeId);
-  void visitStructType(const DICompositeType *STy, bool IsStruct,
-                       uint32_t &TypeId);
-  void visitArrayType(const DICompositeType *ATy, uint32_t &TypeId);
-  void visitEnumType(const DICompositeType *ETy, uint32_t &TypeId);
-  void visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
-                        bool CheckPointer, bool SeenPointer);
-  void visitMapDefType(const DIType *Ty, uint32_t &TypeId);
+                      bool VoidReturn = false);
+  uint32_t visitFwdDeclType(const DICompositeType &CTy, bool IsUnion);
+  std::optional<uint32_t> visitCompositeType(const DICompositeType &CTy);
+  std::optional<uint32_t> visitStructType(const DICompositeType &CTy);
+  uint32_t visitArrayType(const DICompositeType &CTy);
+  std::optional<uint32_t> visitEnumType(const DICompositeType &CTy);
+  std::optional<uint32_t> visitDerivedType(const DIDerivedType &DTy,
+                                           Traversal Mode);
+  uint32_t visitMapDefType(const DIType *Ty);
   /// @}
-
-  /// Check whether the type is a forward declaration candidate or not.
-  bool IsForwardDeclCandidate(const DIType *Base);
 
   /// Get the file content for the subprogram. Certain lines of the file
   /// later may be put into string table and referenced by line info.
@@ -377,12 +378,12 @@ class BTFDebug : public DebugHandlerBase {
       const DISubprogram *SP, uint32_t ProtoTypeId, uint8_t Scope,
       const SmallDenseMap<uint32_t, uint32_t> *ArgIndexMap = nullptr);
 
-  /// Generate BTF type_tag's. If BaseTypeId is nonnegative, the last
-  /// BTF type_tag in the chain points to BaseTypeId. Otherwise, it points to
-  /// the base type of DTy. Return the type id of the first BTF type_tag
-  /// in the chain. If no type_tag's are generated, a negative value
-  /// is returned.
-  int genBTFTypeTags(const DIDerivedType *DTy, int BaseTypeId);
+  /// Build the tag chain from the base outwards. If the base ID is
+  /// unknown, resolve it from DTy during completion. Return the outermost
+  /// tag ID, or no ID if the type has no tags.
+  std::optional<uint32_t>
+  genBTFTypeTags(const DIDerivedType &DTy,
+                 std::optional<uint32_t> BaseTypeId = std::nullopt);
 
   /// Generate one field relocation record.
   void generatePatchImmReloc(const MCSymbol *ORSym, uint32_t RootId,
@@ -427,11 +428,10 @@ public:
   size_t addString(StringRef S) { return StringTable.addString(S); }
 
   /// Get the type id for a particular DIType.
-  uint32_t getTypeId(const DIType *Ty) {
-    assert(Ty && "Invalid null Type");
-    assert(DIToIdMap.find(Ty) != DIToIdMap.end() &&
-           "DIType not added in the BDIToIdMap");
-    return DIToIdMap[Ty];
+  uint32_t getTypeId(const DIType &Ty) const {
+    auto It = DIToIdMap.find(&Ty);
+    assert(It != DIToIdMap.end() && "Missing BTF type ID");
+    return It == DIToIdMap.end() ? 0 : It->second.value_or(0);
   }
 
   /// Process beginning of an instruction.
