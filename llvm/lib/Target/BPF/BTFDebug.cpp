@@ -528,6 +528,13 @@ BTFTypeStruct::BTFTypeStruct(const DICompositeType *STy,
   BTFType.Info = (HasBitField << 31) | (Kind << 24) | Vlen;
 }
 
+// LLVM DI stores a variant part's discriminator separately. BTF represents
+// it as the first member of the union, before the overlapping variants.
+static const DIDerivedType *getBTFDiscriminator(const DICompositeType *Ty) {
+  return Ty->getTag() == dwarf::DW_TAG_variant_part ? Ty->getDiscriminator()
+                                                    : nullptr;
+}
+
 void BTFTypeStruct::completeType(BTFDebug &BDebug) {
   if (IsCompleted)
     return;
@@ -535,26 +542,12 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
 
   BTFType.NameOff = BDebug.addString(STy->getName());
 
-  if (STy->getTag() == dwarf::DW_TAG_variant_part) {
-    // Variant parts might have a discriminator, which has its own memory
-    // location, and variants, which share the memory location afterwards. LLVM
-    // DI doesn't consider discriminator as an element and instead keeps
-    // it as a separate reference.
-    // To keep BTF simple, let's represent the structure as an union with
-    // discriminator as the first element.
-    // The offsets inside variant types are already handled correctly in the
-    // DI.
-    const auto *DTy = STy->getDiscriminator();
-    if (DTy) {
-      struct BTF::BTFMember Discriminator;
-
-      Discriminator.NameOff = BDebug.addString(DTy->getName());
-      Discriminator.Offset = DTy->getOffsetInBits();
-      const auto *BaseTy = DTy->getBaseType();
-      Discriminator.Type = BDebug.getTypeId(BaseTy);
-
-      Members.push_back(Discriminator);
-    }
+  if (const auto *DTy = getBTFDiscriminator(STy)) {
+    struct BTF::BTFMember Discriminator;
+    Discriminator.NameOff = BDebug.addString(DTy->getName());
+    Discriminator.Offset = DTy->getOffsetInBits();
+    Discriminator.Type = BDebug.getTypeId(DTy->getBaseType());
+    Members.push_back(Discriminator);
   }
 
   // Add struct/union members.
@@ -980,17 +973,11 @@ void BTFDebug::visitStructType(const DICompositeType *CTy, bool IsStruct,
     llvm::stable_sort(Elements, [](const DINode *LHS, const DINode *RHS) {
       return getBTFRecordElementOffset(LHS) < getBTFRecordElementOffset(RHS);
     });
-  uint32_t VLen = Elements.size();
-  // Variant parts might have a discriminator. LLVM DI doesn't consider it as
-  // an element and instead keeps it as a separate reference. But we represent
-  // it as an element in BTF.
-  if (CTy->getTag() == dwarf::DW_TAG_variant_part) {
-    const auto *DTy = CTy->getDiscriminator();
-    if (DTy) {
-      visitTypeEntry(DTy);
-      VLen++;
-    }
-  }
+
+  const auto *Discriminator = getBTFDiscriminator(CTy);
+  if (Discriminator)
+    visitTypeEntry(Discriminator);
+  const size_t VLen = Elements.size() + (Discriminator != nullptr);
   if (VLen > BTF::MAX_VLEN)
     return;
 
