@@ -823,9 +823,9 @@ uint32_t BTFDebug::addType(std::unique_ptr<BTFTypeBase> TypeEntry) {
   return Id;
 }
 
-void BTFDebug::visitBasicType(const DIBasicType *BTy, uint32_t &TypeId) {
+std::optional<uint32_t> BTFDebug::visitBasicType(const DIBasicType &BTy) {
   // Only int and binary floating point types are supported in BTF.
-  uint32_t Encoding = BTy->getEncoding();
+  uint32_t Encoding = BTy.getEncoding();
   std::unique_ptr<BTFTypeBase> TypeEntry;
   switch (Encoding) {
   case dwarf::DW_ATE_boolean:
@@ -837,42 +837,39 @@ void BTFDebug::visitBasicType(const DIBasicType *BTy, uint32_t &TypeId) {
     // Create a BTF type instance for this DIBasicType and put it into
     // DIToIdMap for cross-type reference check.
     TypeEntry = std::make_unique<BTFTypeInt>(
-        Encoding, BTy->getSizeInBits(), BTy->getOffsetInBits(), BTy->getName());
+        Encoding, BTy.getSizeInBits(), BTy.getOffsetInBits(), BTy.getName());
     break;
   case dwarf::DW_ATE_float:
     TypeEntry =
-        std::make_unique<BTFTypeFloat>(BTy->getSizeInBits(), BTy->getName());
+        std::make_unique<BTFTypeFloat>(BTy.getSizeInBits(), BTy.getName());
     break;
   default:
-    return;
+    return std::nullopt;
   }
 
-  TypeId = addType(std::move(TypeEntry), *BTy);
+  return addType(std::move(TypeEntry), BTy);
 }
 
 /// Handle subprogram or subroutine types.
-void BTFDebug::visitSubroutineType(
-    const DISubroutineType *STy, bool ForSubprog,
-    const SmallDenseMap<uint32_t, StringRef> &FuncArgNames, uint32_t &TypeId,
-    bool VoidReturn) {
-  DITypeArray Elements = STy->getTypeArray();
+std::optional<uint32_t> BTFDebug::visitSubroutineType(
+    const DISubroutineType &STy, bool ForSubprog,
+    const SmallDenseMap<uint32_t, StringRef> &FuncArgNames, bool VoidReturn) {
+  DITypeArray Elements = STy.getTypeArray();
   // The type array is empty, without even a return type, if the debug info
   // has no types, e.g. with -gline-tables-only. Emit a prototype without
   // return type and parameters then.
   uint32_t VLen = Elements.empty() ? 0 : Elements.size() - 1;
   if (VLen > BTF::MAX_VLEN)
-    return;
+    return std::nullopt;
 
   // Subprogram has a valid non-zero-length name, and the pointee of
   // a function pointer has an empty name. The subprogram type will
   // not be added to DIToIdMap as it should not be referenced by
   // any other types.
   auto TypeEntry = std::make_unique<BTFTypeFuncProto>(
-      STy, VLen, FuncArgNames, false, ArrayRef<uint32_t>(), VoidReturn);
-  if (ForSubprog)
-    TypeId = addType(std::move(TypeEntry)); // For subprogram
-  else
-    TypeId = addType(std::move(TypeEntry), *STy); // For func ptr
+      &STy, VLen, FuncArgNames, false, ArrayRef<uint32_t>(), VoidReturn);
+  const uint32_t TypeId = ForSubprog ? addType(std::move(TypeEntry))
+                                     : addType(std::move(TypeEntry), STy);
 
   // Visit return type and func arg types.
   if (!VoidReturn) {
@@ -882,6 +879,7 @@ void BTFDebug::visitSubroutineType(
     for (unsigned I = 1, N = Elements.size(); I < N; ++I)
       visitTypeEntry(Elements[I]);
   }
+  return TypeId;
 }
 
 void BTFDebug::processDeclAnnotations(DINodeArray Annotations,
@@ -971,13 +969,13 @@ int BTFDebug::genBTFTypeTags(const DIDerivedType *DTy, int BaseTypeId) {
 }
 
 /// Handle structure/union types.
-void BTFDebug::visitStructType(const DICompositeType *CTy, bool IsStruct,
-                               uint32_t &TypeId) {
-  DINodeArray DIElements = CTy->getElements();
+std::optional<uint32_t> BTFDebug::visitStructType(const DICompositeType &CTy,
+                                                  bool IsStruct) {
+  DINodeArray DIElements = CTy.getElements();
   SmallVector<const DINode *, 8> Elements(DIElements.begin(), DIElements.end());
   // Structure elements must have nondecreasing offsets in BTF. Preserve DI
   // order for union and variant-part records.
-  if (CTy->getTag() == dwarf::DW_TAG_structure_type)
+  if (CTy.getTag() == dwarf::DW_TAG_structure_type)
     llvm::stable_sort(Elements, [](const DINode *LHS, const DINode *RHS) {
       return getBTFRecordElementOffset(LHS) < getBTFRecordElementOffset(RHS);
     });
@@ -985,15 +983,15 @@ void BTFDebug::visitStructType(const DICompositeType *CTy, bool IsStruct,
   // Variant parts might have a discriminator. LLVM DI doesn't consider it as
   // an element and instead keeps it as a separate reference. But we represent
   // it as an element in BTF.
-  if (CTy->getTag() == dwarf::DW_TAG_variant_part) {
-    const auto *DTy = CTy->getDiscriminator();
+  if (CTy.getTag() == dwarf::DW_TAG_variant_part) {
+    const auto *DTy = CTy.getDiscriminator();
     if (DTy) {
       visitTypeEntry(DTy);
       VLen++;
     }
   }
   if (VLen > BTF::MAX_VLEN)
-    return;
+    return std::nullopt;
 
   // Check whether we have any bitfield members or not
   bool HasBitField = false;
@@ -1007,13 +1005,13 @@ void BTFDebug::visitStructType(const DICompositeType *CTy, bool IsStruct,
     }
   }
 
-  auto TypeEntry = std::make_unique<BTFTypeStruct>(CTy, Elements, IsStruct,
+  auto TypeEntry = std::make_unique<BTFTypeStruct>(&CTy, Elements, IsStruct,
                                                    HasBitField, VLen);
   StructTypes.push_back(TypeEntry.get());
-  TypeId = addType(std::move(TypeEntry), *CTy);
+  const uint32_t TypeId = addType(std::move(TypeEntry), CTy);
 
   // Check struct/union annotations
-  processDeclAnnotations(CTy->getAnnotations(), TypeId, -1);
+  processDeclAnnotations(CTy.getAnnotations(), TypeId, -1);
 
   // Visit all struct members.
   int FieldNo = 0;
@@ -1036,6 +1034,7 @@ void BTFDebug::visitStructType(const DICompositeType *CTy, bool IsStruct,
     }
     FieldNo++;
   }
+  return TypeId;
 }
 
 // After a diagnostic, use a placeholder length so enclosing types can still
@@ -1059,14 +1058,13 @@ static uint32_t getBTFArrayLength(const DINode *Dimension, MCContext &Ctx) {
   return Count->getZExtValue();
 }
 
-void BTFDebug::visitArrayType(const DICompositeType *CTy, uint32_t &TypeId) {
+uint32_t BTFDebug::visitArrayType(const DICompositeType &CTy) {
   // Visit array element type.
-  uint32_t ElemTypeId = 0;
-  const DIType *ElemType = tryRemoveAtomicType(CTy->getBaseType());
-  visitTypeEntry(ElemType, ElemTypeId, false, false);
+  const DIType *ElemType = tryRemoveAtomicType(CTy.getBaseType());
+  uint32_t ElemTypeId = visitTypeEntry(ElemType);
 
   // Visit array dimensions.
-  DINodeArray Elements = CTy->getElements();
+  DINodeArray Elements = CTy.getElements();
   // Build the inner arrays first. Only the outermost is registered for CTy.
   for (unsigned I = Elements.size(); I > 1; --I) {
     const uint32_t Count = getBTFArrayLength(Elements[I - 1], OS.getContext());
@@ -1075,8 +1073,8 @@ void BTFDebug::visitArrayType(const DICompositeType *CTy, uint32_t &TypeId) {
   // Rust and other languages may omit the dimensions of a zero-length array.
   const uint32_t OuterCount =
       Elements.empty() ? 0 : getBTFArrayLength(Elements[0], OS.getContext());
-  TypeId =
-      addType(std::make_unique<BTFTypeArray>(ElemTypeId, OuterCount), *CTy);
+  const uint32_t TypeId =
+      addType(std::make_unique<BTFTypeArray>(ElemTypeId, OuterCount), CTy);
 
   // The IR does not have a type for array index while BTF wants one.
   // So create an array index type if there is none.
@@ -1085,64 +1083,56 @@ void BTFDebug::visitArrayType(const DICompositeType *CTy, uint32_t &TypeId) {
                                                    0, "__ARRAY_SIZE_TYPE__");
     ArrayIndexTypeId = addType(std::move(TypeEntry));
   }
+  return TypeId;
 }
 
-void BTFDebug::visitEnumType(const DICompositeType *CTy, uint32_t &TypeId) {
-  DINodeArray Elements = CTy->getElements();
+std::optional<uint32_t> BTFDebug::visitEnumType(const DICompositeType &CTy) {
+  DINodeArray Elements = CTy.getElements();
   uint32_t VLen = Elements.size();
   if (VLen > BTF::MAX_VLEN)
-    return;
+    return std::nullopt;
 
   bool IsSigned = false;
   unsigned NumBits = 32;
   // No BaseType implies forward declaration in which case a
   // BTFTypeEnum with Vlen = 0 is emitted.
-  if (CTy->getBaseType() != nullptr) {
+  if (CTy.getBaseType() != nullptr) {
     const auto *BTy =
-        cast<DIBasicType>(stripDITypeAttributes(CTy->getBaseType()));
+        cast<DIBasicType>(stripDITypeAttributes(CTy.getBaseType()));
     IsSigned = BTy->getEncoding() == dwarf::DW_ATE_signed ||
                BTy->getEncoding() == dwarf::DW_ATE_signed_char;
     NumBits = BTy->getSizeInBits();
   }
 
-  if (NumBits <= 32) {
-    auto TypeEntry = std::make_unique<BTFTypeEnum>(CTy, VLen, IsSigned);
-    TypeId = addType(std::move(TypeEntry), *CTy);
-  } else {
-    assert(NumBits == 64);
-    auto TypeEntry = std::make_unique<BTFTypeEnum64>(CTy, VLen, IsSigned);
-    TypeId = addType(std::move(TypeEntry), *CTy);
-  }
-  // No need to visit base type as BTF does not encode it.
+  // No need to visit the base type as BTF does not encode it.
+  if (NumBits <= 32)
+    return addType(std::make_unique<BTFTypeEnum>(&CTy, VLen, IsSigned), CTy);
+  assert(NumBits == 64);
+  return addType(std::make_unique<BTFTypeEnum64>(&CTy, VLen, IsSigned), CTy);
 }
 
 /// Handle structure/union forward declarations.
-void BTFDebug::visitFwdDeclType(const DICompositeType *CTy, bool IsUnion,
-                                uint32_t &TypeId) {
-  auto TypeEntry = std::make_unique<BTFTypeFwd>(CTy->getName(), IsUnion);
-  TypeId = addType(std::move(TypeEntry), *CTy);
+uint32_t BTFDebug::visitFwdDeclType(const DICompositeType &CTy, bool IsUnion) {
+  auto TypeEntry = std::make_unique<BTFTypeFwd>(CTy.getName(), IsUnion);
+  return addType(std::move(TypeEntry), CTy);
 }
 
 /// Handle structure, union, array and enumeration types.
-void BTFDebug::visitCompositeType(const DICompositeType *CTy,
-                                  uint32_t &TypeId) {
-  auto Tag = CTy->getTag();
+std::optional<uint32_t>
+BTFDebug::visitCompositeType(const DICompositeType &CTy) {
+  auto Tag = CTy.getTag();
   switch (Tag) {
   case dwarf::DW_TAG_structure_type:
   case dwarf::DW_TAG_union_type:
   case dwarf::DW_TAG_variant_part:
     // Handle forward declaration differently as it does not have members.
-    if (CTy->isForwardDecl())
-      visitFwdDeclType(CTy, Tag == dwarf::DW_TAG_union_type, TypeId);
-    else
-      visitStructType(CTy, Tag == dwarf::DW_TAG_structure_type, TypeId);
-    break;
+    if (CTy.isForwardDecl())
+      return visitFwdDeclType(CTy, Tag == dwarf::DW_TAG_union_type);
+    return visitStructType(CTy, Tag == dwarf::DW_TAG_structure_type);
   case dwarf::DW_TAG_array_type:
-    visitArrayType(CTy, TypeId);
-    break;
+    return visitArrayType(CTy);
   case dwarf::DW_TAG_enumeration_type:
-    visitEnumType(CTy, TypeId);
-    break;
+    return visitEnumType(CTy);
   default:
     llvm_unreachable("Unexpected DI tag of a composite type");
   }
@@ -1160,64 +1150,62 @@ bool BTFDebug::IsForwardDeclCandidate(const DIType *Base) {
 }
 
 /// Handle pointer, typedef, const, volatile, restrict and member types.
-void BTFDebug::visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
-                                bool CheckPointer, bool SeenPointer) {
-  unsigned Tag = DTy->getTag();
+std::optional<uint32_t> BTFDebug::visitDerivedType(const DIDerivedType &DTy,
+                                                   bool CheckPointer,
+                                                   bool SeenPointer) {
+  unsigned Tag = DTy.getTag();
 
   if (Tag == dwarf::DW_TAG_atomic_type)
-    return visitTypeEntry(DTy->getBaseType(), TypeId, CheckPointer,
-                          SeenPointer);
+    return visitTypeEntry(DTy.getBaseType(), CheckPointer, SeenPointer);
 
   /// Try to avoid chasing pointees, esp. structure pointees which may
   /// unnecessary bring in a lot of types.
   if (CheckPointer && !SeenPointer) {
-    SeenPointer = Tag == dwarf::DW_TAG_pointer_type && !DTy->getAnnotations();
+    SeenPointer = Tag == dwarf::DW_TAG_pointer_type && !DTy.getAnnotations();
   }
 
   if (CheckPointer && SeenPointer) {
-    const DIType *Base = DTy->getBaseType();
+    const DIType *Base = DTy.getBaseType();
     if (Base) {
       if (IsForwardDeclCandidate(Base)) {
         /// Find a candidate, generate a fixup. Later on the struct/union
         /// pointee type will be replaced with either a real type or
         /// a forward declaration.
-        auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, Tag, true);
+        auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, true);
         auto &Fixup = FixupDerivedTypes[cast<DICompositeType>(Base)];
-        Fixup.push_back(std::make_pair(DTy, TypeEntry.get()));
-        TypeId = addType(std::move(TypeEntry), *DTy);
-        return;
+        Fixup.push_back(std::make_pair(&DTy, TypeEntry.get()));
+        return addType(std::move(TypeEntry), DTy);
       }
     }
   }
 
+  if (Tag == dwarf::DW_TAG_member)
+    return visitTypeEntry(DTy.getBaseType(), true, false);
+
+  uint32_t TypeId;
   if (Tag == dwarf::DW_TAG_pointer_type || Tag == dwarf::DW_TAG_typedef) {
-    int TmpTypeId = genBTFTypeTags(DTy, -1);
+    int TmpTypeId = genBTFTypeTags(&DTy, -1);
     if (TmpTypeId >= 0) {
       auto TypeDEntry =
-          std::make_unique<BTFTypeDerived>(TmpTypeId, Tag, DTy->getName());
-      TypeId = addType(std::move(TypeDEntry), *DTy);
+          std::make_unique<BTFTypeDerived>(TmpTypeId, Tag, DTy.getName());
+      TypeId = addType(std::move(TypeDEntry), DTy);
     } else {
-      auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, Tag, false);
-      TypeId = addType(std::move(TypeEntry), *DTy);
+      auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, false);
+      TypeId = addType(std::move(TypeEntry), DTy);
     }
     if (Tag == dwarf::DW_TAG_typedef)
-      processDeclAnnotations(DTy->getAnnotations(), TypeId, -1);
+      processDeclAnnotations(DTy.getAnnotations(), TypeId, -1);
   } else if (Tag == dwarf::DW_TAG_const_type ||
              Tag == dwarf::DW_TAG_volatile_type ||
              Tag == dwarf::DW_TAG_restrict_type) {
-    auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, Tag, false);
-    TypeId = addType(std::move(TypeEntry), *DTy);
-  } else if (Tag != dwarf::DW_TAG_member) {
-    return;
+    auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, false);
+    TypeId = addType(std::move(TypeEntry), DTy);
+  } else {
+    return std::nullopt;
   }
 
-  // Visit base type of pointer, typedef, const, volatile, restrict or
-  // struct/union member.
-  uint32_t TempTypeId = 0;
-  if (Tag == dwarf::DW_TAG_member)
-    visitTypeEntry(DTy->getBaseType(), TempTypeId, true, false);
-  else
-    visitTypeEntry(DTy->getBaseType(), TempTypeId, CheckPointer, SeenPointer);
+  visitTypeEntry(DTy.getBaseType(), CheckPointer, SeenPointer);
+  return TypeId;
 }
 
 /// Visit a type entry. CheckPointer is true if the type has
@@ -1227,13 +1215,12 @@ void BTFDebug::visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
 /// do pruning for struct/union types so some of these types
 /// will not be emitted in BTF and rather forward declarations
 /// will be generated.
-void BTFDebug::visitTypeEntry(const DIType *Ty, uint32_t &TypeId,
-                              bool CheckPointer, bool SeenPointer) {
-  TypeId = 0;
+uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, bool CheckPointer,
+                                  bool SeenPointer) {
   if (!Ty)
-    return;
+    return 0;
   if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end()) {
-    TypeId = It->second;
+    const uint32_t TypeId = It->second;
 
     // To handle the case like the following:
     //    struct t;
@@ -1280,33 +1267,29 @@ void BTFDebug::visitTypeEntry(const DIType *Ty, uint32_t &TypeId,
               if (IsForwardDeclCandidate(BaseTy))
                 break;
             }
-            uint32_t TmpTypeId;
-            visitTypeEntry(BaseTy, TmpTypeId, CheckPointer, SeenPointer);
+            visitTypeEntry(BaseTy, CheckPointer, SeenPointer);
             break;
           }
         }
       }
     }
-
-    return;
+    return TypeId;
   }
 
+  std::optional<uint32_t> TypeId;
   if (const auto *BTy = dyn_cast<DIBasicType>(Ty))
-    visitBasicType(BTy, TypeId);
+    TypeId = visitBasicType(*BTy);
   else if (const auto *STy = dyn_cast<DISubroutineType>(Ty))
-    visitSubroutineType(STy, false, SmallDenseMap<uint32_t, StringRef>(),
-                        TypeId);
+    TypeId = visitSubroutineType(*STy, false, {});
   else if (const auto *CTy = dyn_cast<DICompositeType>(Ty))
-    visitCompositeType(CTy, TypeId);
+    TypeId = visitCompositeType(*CTy);
   else if (const auto *DTy = dyn_cast<DIDerivedType>(Ty))
-    visitDerivedType(DTy, TypeId, CheckPointer, SeenPointer);
+    TypeId = visitDerivedType(*DTy, CheckPointer, SeenPointer);
   else
     llvm_unreachable("Unknown DIType");
 
-  // Members and atomic qualifiers have no BTF record of their own.
-  if (TypeId || Ty->getTag() == dwarf::DW_TAG_member ||
-      Ty->getTag() == dwarf::DW_TAG_atomic_type)
-    return;
+  if (TypeId)
+    return *TypeId;
 
   // Record ID zero for error recovery so subsequent visits and references
   // to the same type resolve without another diagnostic.
@@ -1315,35 +1298,26 @@ void BTFDebug::visitTypeEntry(const DIType *Ty, uint32_t &TypeId,
   if (StringRef Name = Ty->getName(); !Name.empty())
     raw_svector_ostream(Message) << " '" << Name << "'";
   OS.getContext().reportError({}, Message);
+  return 0;
 }
 
-void BTFDebug::visitTypeEntry(const DIType *Ty) {
-  uint32_t TypeId;
-  visitTypeEntry(Ty, TypeId, false, false);
-}
+uint32_t BTFDebug::visitMapDefType(const DIType *Ty) {
+  if (!Ty)
+    return 0;
+  if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end())
+    return It->second;
 
-void BTFDebug::visitMapDefType(const DIType *Ty, uint32_t &TypeId) {
-  if (!Ty) {
-    TypeId = 0;
-    return;
-  }
-  if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end()) {
-    TypeId = It->second;
-    return;
-  }
-
-  uint32_t TmpId;
   switch (Ty->getTag()) {
   case dwarf::DW_TAG_typedef:
   case dwarf::DW_TAG_const_type:
   case dwarf::DW_TAG_volatile_type:
   case dwarf::DW_TAG_restrict_type:
   case dwarf::DW_TAG_pointer_type:
-    visitMapDefType(dyn_cast<DIDerivedType>(Ty)->getBaseType(), TmpId);
+    visitMapDefType(dyn_cast<DIDerivedType>(Ty)->getBaseType());
     break;
   case dwarf::DW_TAG_array_type:
     // Visit nested map array and jump to the element type
-    visitMapDefType(dyn_cast<DICompositeType>(Ty)->getBaseType(), TmpId);
+    visitMapDefType(dyn_cast<DICompositeType>(Ty)->getBaseType());
     break;
   case dwarf::DW_TAG_structure_type: {
     // Visit all struct members to ensure their types are visited.
@@ -1358,9 +1332,9 @@ void BTFDebug::visitMapDefType(const DIType *Ty, uint32_t &TypeId) {
       // In that case, visit the member with `visitMapDefType` instead of
       // `visitTypeEntry`, treating it specifically as a map definition rather
       // than as a regular composite type.
-      const auto *MemberCTy = dyn_cast<DICompositeType>(MemberBaseType);
+      const auto *MemberCTy = dyn_cast_or_null<DICompositeType>(MemberBaseType);
       if (MemberCTy) {
-        visitMapDefType(MemberBaseType, TmpId);
+        visitMapDefType(MemberBaseType);
       } else {
         visitTypeEntry(MemberBaseType);
       }
@@ -1372,7 +1346,7 @@ void BTFDebug::visitMapDefType(const DIType *Ty, uint32_t &TypeId) {
   }
 
   // Visit this type, struct or a const/typedef/volatile/restrict type
-  visitTypeEntry(Ty, TypeId, false, false);
+  return visitTypeEntry(Ty);
 }
 
 /// Read file contents from the actual file or from the source
@@ -1617,7 +1591,7 @@ void BTFDebug::beginFunctionImpl(const MachineFunction *MF) {
   }
 
   // Construct subprogram func proto type.
-  uint32_t ProtoTypeId, FuncTypeId;
+  uint32_t FuncTypeId;
   // A function is static if it has local linkage. This is usually because it
   // is local to its compile unit, but it may also have been internalized
   // later, e.g. by bpf-linker. The verifier checks global functions on their
@@ -1659,7 +1633,7 @@ void BTFDebug::beginFunctionImpl(const MachineFunction *MF) {
       auto TypeEntry = std::make_unique<BTFTypeFuncProto>(
           SP->getType(), AliveParamIndices.size(), FuncArgNames, true,
           AliveParamIndices, VoidReturn);
-      ProtoTypeId = addType(std::move(TypeEntry));
+      const uint32_t ProtoTypeId = addType(std::move(TypeEntry));
       FuncTypeId = processDISubprogram(SP, ProtoTypeId, Scope, &ArgIndexMap);
     }
   }
@@ -1667,9 +1641,15 @@ void BTFDebug::beginFunctionImpl(const MachineFunction *MF) {
   if (!UseFilteredParams) {
     // Fall back to the full source prototype, still voiding the return
     // type if compiler removed it.
-    visitSubroutineType(SP->getType(), true, FuncArgNames, ProtoTypeId,
-                        VoidReturn);
-    FuncTypeId = processDISubprogram(SP, ProtoTypeId, Scope);
+    auto ProtoTypeId =
+        visitSubroutineType(*SP->getType(), true, FuncArgNames, VoidReturn);
+    if (!ProtoTypeId) {
+      SkipInstruction = true;
+      OS.getContext().reportError(
+          {}, "too many parameters for BTF function prototype");
+      return;
+    }
+    FuncTypeId = processDISubprogram(SP, *ProtoTypeId, Scope);
   }
 
   for (const auto &TypeEntry : TypeEntries)
@@ -1698,8 +1678,7 @@ void BTFDebug::endFunctionImpl(const MachineFunction *MF) {
 /// On-demand populate types as requested from abstract member
 /// accessing or preserve debuginfo type.
 unsigned BTFDebug::populateType(const DIType *Ty) {
-  unsigned Id;
-  visitTypeEntry(Ty, Id, false, false);
+  const unsigned Id = visitTypeEntry(Ty);
   for (const auto &TypeEntry : TypeEntries)
     TypeEntry->completeType(*this);
   return Id;
@@ -1880,18 +1859,11 @@ void BTFDebug::processGlobals(bool ProcessingMapDef) {
     if (GVs.size() == 0)
       continue;
 
-    uint32_t GVTypeId = 0;
-    DIGlobalVariable *DIGlobal = nullptr;
-    for (auto *GVE : GVs) {
-      DIGlobal = GVE->getVariable();
-      if (SecName.starts_with(".maps"))
-        visitMapDefType(DIGlobal->getType(), GVTypeId);
-      else {
-        const DIType *Ty = tryRemoveAtomicType(DIGlobal->getType());
-        visitTypeEntry(Ty, GVTypeId, false, false);
-      }
-      break;
-    }
+    const auto *DIGlobal = GVs.front()->getVariable();
+    const DIType *Ty = DIGlobal->getType();
+    const uint32_t GVTypeId = ProcessingMapDef
+                                  ? visitMapDefType(Ty)
+                                  : visitTypeEntry(tryRemoveAtomicType(Ty));
 
     // Only support the following globals:
     //  . static variables
@@ -2038,10 +2010,13 @@ void BTFDebug::processFuncPrototypes(const Function *F) {
   if (!ProtoFunctions.insert(F).second)
     return;
 
-  uint32_t ProtoTypeId;
-  const SmallDenseMap<uint32_t, StringRef> FuncArgNames;
-  visitSubroutineType(SP->getType(), false, FuncArgNames, ProtoTypeId);
-  uint32_t FuncId = processDISubprogram(SP, ProtoTypeId, BTF::FUNC_EXTERN);
+  auto ProtoTypeId = visitSubroutineType(*SP->getType(), false, {});
+  if (!ProtoTypeId) {
+    OS.getContext().reportError(
+        {}, "too many parameters for BTF function prototype");
+    return;
+  }
+  uint32_t FuncId = processDISubprogram(SP, *ProtoTypeId, BTF::FUNC_EXTERN);
 
   if (F->hasSection()) {
     StringRef SecName = F->getSection();

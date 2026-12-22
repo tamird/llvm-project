@@ -21,6 +21,7 @@
 #include "llvm/DebugInfo/BTF/BTF.h"
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 
 namespace llvm {
@@ -327,24 +328,22 @@ class BTFDebug : public DebugHandlerBase {
 
   /// IR type visiting functions.
   /// @{
-  void visitTypeEntry(const DIType *Ty);
-  void visitTypeEntry(const DIType *Ty, uint32_t &TypeId, bool CheckPointer,
-                      bool SeenPointer);
-  void visitBasicType(const DIBasicType *BTy, uint32_t &TypeId);
-  void
-  visitSubroutineType(const DISubroutineType *STy, bool ForSubprog,
+  uint32_t visitTypeEntry(const DIType *Ty, bool CheckPointer = false,
+                          bool SeenPointer = false);
+  std::optional<uint32_t> visitBasicType(const DIBasicType &BTy);
+  std::optional<uint32_t>
+  visitSubroutineType(const DISubroutineType &STy, bool ForSubprog,
                       const SmallDenseMap<uint32_t, StringRef> &FuncArgNames,
-                      uint32_t &TypeId, bool VoidReturn = false);
-  void visitFwdDeclType(const DICompositeType *CTy, bool IsUnion,
-                        uint32_t &TypeId);
-  void visitCompositeType(const DICompositeType *CTy, uint32_t &TypeId);
-  void visitStructType(const DICompositeType *STy, bool IsStruct,
-                       uint32_t &TypeId);
-  void visitArrayType(const DICompositeType *ATy, uint32_t &TypeId);
-  void visitEnumType(const DICompositeType *ETy, uint32_t &TypeId);
-  void visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
-                        bool CheckPointer, bool SeenPointer);
-  void visitMapDefType(const DIType *Ty, uint32_t &TypeId);
+                      bool VoidReturn = false);
+  uint32_t visitFwdDeclType(const DICompositeType &CTy, bool IsUnion);
+  std::optional<uint32_t> visitCompositeType(const DICompositeType &CTy);
+  std::optional<uint32_t> visitStructType(const DICompositeType &CTy,
+                                          bool IsStruct);
+  uint32_t visitArrayType(const DICompositeType &CTy);
+  std::optional<uint32_t> visitEnumType(const DICompositeType &CTy);
+  std::optional<uint32_t> visitDerivedType(const DIDerivedType &DTy,
+                                           bool CheckPointer, bool SeenPointer);
+  uint32_t visitMapDefType(const DIType *Ty);
   /// @}
 
   /// Check whether the type is a forward declaration candidate or not.
