@@ -538,8 +538,7 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
     struct BTF::BTFMember Discriminator;
     Discriminator.NameOff = BDebug.addString(DTy->getName());
     Discriminator.Offset = DTy->getOffsetInBits();
-    const auto *BaseTy = DTy->getBaseType();
-    Discriminator.Type = BaseTy ? BDebug.getTypeId(*BaseTy) : 0;
+    Discriminator.Type = resolveTypeRef(BDebug, getBaseTypeRef(*DTy));
     Members.push_back(Discriminator);
   }
 
@@ -558,8 +557,7 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
       } else {
         BTFMember.Offset = DDTy->getOffsetInBits();
       }
-      const auto *BaseTy = tryRemoveAtomicType(DDTy->getBaseType());
-      BTFMember.Type = BaseTy ? BDebug.getTypeId(*BaseTy) : 0;
+      BTFMember.Type = resolveTypeRef(BDebug, getBaseTypeRef(*DDTy));
       break;
     }
     case dwarf::DW_TAG_variant_part: {
