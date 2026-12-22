@@ -1220,7 +1220,9 @@ uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, bool CheckPointer,
   if (!Ty)
     return 0;
   if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end()) {
-    const uint32_t TypeId = It->second;
+    if (!It->second)
+      return 0;
+    const uint32_t TypeId = *It->second;
 
     // To handle the case like the following:
     //    struct t;
@@ -1291,9 +1293,8 @@ uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, bool CheckPointer,
   if (TypeId)
     return *TypeId;
 
-  // Record ID zero for error recovery so subsequent visits and references
-  // to the same type resolve without another diagnostic.
-  DIToIdMap.try_emplace(Ty, 0);
+  // Repeated visits must not diagnose the same type again.
+  DIToIdMap.try_emplace(Ty, std::nullopt);
   SmallString<128> Message("unsupported BTF type");
   if (StringRef Name = Ty->getName(); !Name.empty())
     raw_svector_ostream(Message) << " '" << Name << "'";
@@ -1305,7 +1306,7 @@ uint32_t BTFDebug::visitMapDefType(const DIType *Ty) {
   if (!Ty)
     return 0;
   if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end())
-    return It->second;
+    return It->second.value_or(0);
 
   switch (Ty->getTag()) {
   case dwarf::DW_TAG_typedef:

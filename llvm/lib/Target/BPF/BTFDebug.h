@@ -304,7 +304,9 @@ class BTFDebug : public DebugHandlerBase {
   bool MapDefNotCollected;
   BTFStringTable StringTable;
   std::vector<std::unique_ptr<BTFTypeBase>> TypeEntries;
-  DenseMap<const DIType *, uint32_t> DIToIdMap;
+  // Absent types are unvisited. A diagnosed type has no ID. Only records
+  // have IDs here; void has no debug node and never enters the map.
+  DenseMap<const DIType *, std::optional<uint32_t>> DIToIdMap;
   std::map<uint32_t, std::vector<BTFFuncInfo>> FuncInfoTable;
   std::map<uint32_t, std::vector<BTFLineInfo>> LineInfoTable;
   std::map<uint32_t, std::vector<BTFFieldReloc>> FieldRelocTable;
@@ -429,7 +431,7 @@ public:
   uint32_t getTypeId(const DIType &Ty) const {
     auto It = DIToIdMap.find(&Ty);
     assert(It != DIToIdMap.end() && "Missing BTF type ID");
-    return It == DIToIdMap.end() ? 0 : It->second;
+    return It == DIToIdMap.end() ? 0 : It->second.value_or(0);
   }
 
   /// Process beginning of an instruction.
