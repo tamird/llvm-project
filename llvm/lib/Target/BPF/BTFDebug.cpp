@@ -233,7 +233,8 @@ static bool canUseNocallOptimizedSignature(
   auto ArgIt = MF.getFunction().arg_begin();
   for (unsigned I = 0, N = AliveArgs.size(); I < N; ++I, ++ArgIt) {
     auto [ArgNo, Reg] = AliveArgs[I];
-    if (!sourceArgMatchesIRType(Elements[ArgNo], ArgIt->getType())) {
+    if (ArgNo >= Elements.size() ||
+        !sourceArgMatchesIRType(Elements[ArgNo], ArgIt->getType())) {
       LLVM_DEBUG(dbgs() << "BTF skip " << MF.getName()
                         << ": type mismatch for source arg " << ArgNo
                         << " at IR position " << I << "\n");
@@ -593,15 +594,13 @@ void BTFTypeStruct::emitType(MCStreamer &OS) {
 /// are empty for pointee of function pointer case, and are valid names
 /// for subprogram.
 BTFTypeFuncProto::BTFTypeFuncProto(
-    const DISubroutineType *STy, uint32_t VLen,
-    const SmallDenseMap<uint32_t, StringRef> &FuncArgNames,
-    bool UseFilteredParams, ArrayRef<uint32_t> AliveParamIndices,
-    bool VoidReturn)
+    const DISubroutineType &STy,
+    const SmallDenseMap<uint32_t, StringRef> &FuncArgNames, bool VoidReturn,
+    std::optional<SmallVector<uint32_t, 8>> AliveParamIndices)
     : STy(STy), FuncArgNames(FuncArgNames),
-      AliveParamIndices(AliveParamIndices),
-      UseFilteredParams(UseFilteredParams), VoidReturn(VoidReturn) {
+      AliveParamIndices(std::move(AliveParamIndices)), VoidReturn(VoidReturn) {
   Kind = BTF::BTF_KIND_FUNC_PROTO;
-  BTFType.Info = (Kind << 24) | VLen;
+  BTFType.Info = Kind << 24;
 }
 
 void BTFTypeFuncProto::completeType(BTFDebug &BDebug) {
@@ -609,7 +608,7 @@ void BTFTypeFuncProto::completeType(BTFDebug &BDebug) {
     return;
   IsCompleted = true;
 
-  DITypeArray Elements = STy->getTypeArray();
+  DITypeArray Elements = STy.getTypeArray();
   if (VoidReturn || Elements.empty()) {
     BTFType.Type = 0;
   } else {
@@ -633,14 +632,14 @@ void BTFTypeFuncProto::completeType(BTFDebug &BDebug) {
     Parameters.push_back(Param);
   };
 
-  if (UseFilteredParams) {
-    for (uint32_t I : AliveParamIndices)
+  if (AliveParamIndices) {
+    for (uint32_t I : *AliveParamIndices)
       EmitParam(I);
-    return;
+  } else {
+    for (unsigned I = 1, N = Elements.size(); I < N; ++I)
+      EmitParam(I);
   }
-
-  for (unsigned I = 1, N = Elements.size(); I < N; ++I)
-    EmitParam(I);
+  BTFType.Info |= Parameters.size();
 }
 
 void BTFTypeFuncProto::emitType(MCStreamer &OS) {
@@ -837,8 +836,8 @@ std::optional<uint32_t> BTFDebug::visitSubroutineType(
   // a function pointer has an empty name. The subprogram type will
   // not be added to DIToIdMap as it should not be referenced by
   // any other types.
-  auto TypeEntry = std::make_unique<BTFTypeFuncProto>(
-      &STy, VLen, FuncArgNames, false, ArrayRef<uint32_t>(), VoidReturn);
+  auto TypeEntry =
+      std::make_unique<BTFTypeFuncProto>(STy, FuncArgNames, VoidReturn);
   const uint32_t TypeId = ForSubprog ? addType(std::move(TypeEntry))
                                      : addType(std::move(TypeEntry), STy);
 
@@ -1522,14 +1521,14 @@ void BTFDebug::beginFunctionImpl(const MachineFunction *MF) {
         ArgIndexMap[ArgReg.first] = I;
       }
 
-      if (!VoidReturn)
+      if (!VoidReturn && !Elements.empty())
         visitTypeEntry(Elements[0]);
       for (uint32_t ArgNo : AliveParamIndices)
         visitTypeEntry(Elements[ArgNo]);
 
       auto TypeEntry = std::make_unique<BTFTypeFuncProto>(
-          SP->getType(), AliveParamIndices.size(), FuncArgNames, true,
-          AliveParamIndices, VoidReturn);
+          *SP->getType(), FuncArgNames, VoidReturn,
+          std::move(AliveParamIndices));
       const uint32_t ProtoTypeId = addType(std::move(TypeEntry));
       FuncTypeId = processDISubprogram(SP, ProtoTypeId, Scope, &ArgIndexMap);
     }

@@ -145,19 +145,19 @@ public:
 
 /// Handle function pointer.
 class BTFTypeFuncProto : public BTFTypeBase {
-  const DISubroutineType *STy;
+  const DISubroutineType &STy;
   SmallDenseMap<uint32_t, StringRef> FuncArgNames;
-  SmallVector<uint32_t, 8> AliveParamIndices;
-  bool UseFilteredParams = false;
+  // An empty selection means all parameters were removed. No selection
+  // means the full source prototype.
+  std::optional<SmallVector<uint32_t, 8>> AliveParamIndices;
   std::vector<struct BTF::BTFParam> Parameters;
-  bool VoidReturn = false;
+  bool VoidReturn;
 
 public:
-  BTFTypeFuncProto(const DISubroutineType *STy, uint32_t NumParams,
-                   const SmallDenseMap<uint32_t, StringRef> &FuncArgNames,
-                   bool UseFilteredParams = false,
-                   ArrayRef<uint32_t> AliveParamIndices = {},
-                   bool VoidReturn = false);
+  BTFTypeFuncProto(
+      const DISubroutineType &STy,
+      const SmallDenseMap<uint32_t, StringRef> &FuncArgNames, bool VoidReturn,
+      std::optional<SmallVector<uint32_t, 8>> AliveParamIndices = std::nullopt);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + Parameters.size() * BTF::BTFParamSize;
   }
