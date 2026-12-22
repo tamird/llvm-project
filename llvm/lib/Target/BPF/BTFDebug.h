@@ -20,9 +20,11 @@
 #include "llvm/CodeGen/DebugHandlerBase.h"
 #include "llvm/DebugInfo/BTF/BTF.h"
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
+#include <variant>
 
 namespace llvm {
 
@@ -61,18 +63,19 @@ public:
   virtual void emitType(MCStreamer &OS);
 };
 
-/// Handle several derived types include pointer, const,
-/// volatile, typedef and restrict.
+/// A reference to an existing record (including ID zero for void) or a
+/// debug type whose record will be available when the type is completed.
+using BTFTypeRef = std::variant<uint32_t, std::reference_wrapper<const DIType>>;
+
+/// Handle pointer, const, volatile, typedef and restrict.
 class BTFTypeDerived : public BTFTypeBase {
-  const DIDerivedType *DTy;
-  bool NeedsFixup;
   StringRef Name;
+  // Only pointees awaiting a definition or forward declaration lack a base.
+  std::optional<BTFTypeRef> Base;
 
 public:
-  BTFTypeDerived(const DIDerivedType *Ty, unsigned Tag, bool NeedsFixup);
-  BTFTypeDerived(unsigned NextTypeId, unsigned Tag, StringRef Name);
+  BTFTypeDerived(const DIDerivedType &Ty, std::optional<BTFTypeRef> Base);
   void completeType(BTFDebug &BDebug) override;
-  void emitType(MCStreamer &OS) override;
   void setPointeeType(uint32_t PointeeType);
 };
 
@@ -242,12 +245,11 @@ public:
 };
 
 class BTFTypeTypeTag : public BTFTypeBase {
-  const DIDerivedType *DTy;
+  BTFTypeRef Base;
   StringRef Tag;
 
 public:
-  BTFTypeTypeTag(uint32_t NextTypeId, StringRef Tag);
-  BTFTypeTypeTag(const DIDerivedType *DTy, StringRef Tag);
+  BTFTypeTypeTag(BTFTypeRef Base, StringRef Tag);
   void completeType(BTFDebug &BDebug) override;
 };
 

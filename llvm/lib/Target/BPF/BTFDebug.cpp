@@ -265,10 +265,23 @@ void BTFTypeBase::emitType(MCStreamer &OS) {
   OS.emitInt32(BTFType.Size);
 }
 
-BTFTypeDerived::BTFTypeDerived(const DIDerivedType *DTy, unsigned Tag,
-                               bool NeedsFixup)
-    : DTy(DTy), NeedsFixup(NeedsFixup), Name(DTy->getName()) {
-  switch (Tag) {
+static BTFTypeRef getBaseTypeRef(const DIDerivedType &Ty) {
+  if (const DIType *Base = tryRemoveAtomicType(Ty.getBaseType()))
+    return std::cref(*Base);
+  return 0u;
+}
+
+static uint32_t resolveTypeRef(const BTFDebug &BDebug, BTFTypeRef Base) {
+  if (const auto *Id = std::get_if<uint32_t>(&Base))
+    return *Id;
+  return BDebug.getTypeId(
+      std::get<std::reference_wrapper<const DIType>>(Base).get());
+}
+
+BTFTypeDerived::BTFTypeDerived(const DIDerivedType &Ty,
+                               std::optional<BTFTypeRef> Base)
+    : Name(Ty.getName()), Base(Base) {
+  switch (Ty.getTag()) {
   case dwarf::DW_TAG_pointer_type:
     Kind = BTF::BTF_KIND_PTR;
     break;
@@ -288,25 +301,6 @@ BTFTypeDerived::BTFTypeDerived(const DIDerivedType *DTy, unsigned Tag,
     llvm_unreachable("Unknown DIDerivedType Tag");
   }
   BTFType.Info = Kind << 24;
-}
-
-/// Used by DW_TAG_pointer_type and DW_TAG_typedef only.
-BTFTypeDerived::BTFTypeDerived(unsigned NextTypeId, unsigned Tag,
-                               StringRef Name)
-    : DTy(nullptr), NeedsFixup(false), Name(Name) {
-  switch (Tag) {
-  case dwarf::DW_TAG_pointer_type:
-    Kind = BTF::BTF_KIND_PTR;
-    break;
-  case dwarf::DW_TAG_typedef:
-    Kind = BTF::BTF_KIND_TYPEDEF;
-    break;
-  default:
-    llvm_unreachable("Tag must be pointer or typedef");
-  }
-
-  BTFType.Info = Kind << 24;
-  BTFType.Type = NextTypeId;
 }
 
 void BTFTypeDerived::completeType(BTFDebug &BDebug) {
@@ -333,18 +327,16 @@ void BTFTypeDerived::completeType(BTFDebug &BDebug) {
     break;
   }
 
-  if (NeedsFixup || !DTy)
-    return;
-
-  // A pointer, qualifier, or typedef can refer to void.
-  const DIType *Base = tryRemoveAtomicType(DTy->getBaseType());
-  BTFType.Type = Base ? BDebug.getTypeId(*Base) : 0;
+  if (Base)
+    BTFType.Type = resolveTypeRef(BDebug, *Base);
 }
 
-void BTFTypeDerived::emitType(MCStreamer &OS) { BTFTypeBase::emitType(OS); }
-
 void BTFTypeDerived::setPointeeType(uint32_t PointeeType) {
-  BTFType.Type = PointeeType;
+  assert(!Base && "Pointee already resolved");
+  Base = PointeeType;
+  // A function can complete this record before endModule resolves pointees.
+  if (IsCompleted)
+    BTFType.Type = PointeeType;
 }
 
 /// Represent a struct/union forward declaration.
@@ -761,15 +753,8 @@ void BTFTypeDeclTag::emitType(MCStreamer &OS) {
   OS.emitInt32(Info);
 }
 
-BTFTypeTypeTag::BTFTypeTypeTag(uint32_t NextTypeId, StringRef Tag)
-    : DTy(nullptr), Tag(Tag) {
-  Kind = BTF::BTF_KIND_TYPE_TAG;
-  BTFType.Info = Kind << 24;
-  BTFType.Type = NextTypeId;
-}
-
-BTFTypeTypeTag::BTFTypeTypeTag(const DIDerivedType *DTy, StringRef Tag)
-    : DTy(DTy), Tag(Tag) {
+BTFTypeTypeTag::BTFTypeTypeTag(BTFTypeRef Base, StringRef Tag)
+    : Base(Base), Tag(Tag) {
   Kind = BTF::BTF_KIND_TYPE_TAG;
   BTFType.Info = Kind << 24;
 }
@@ -779,13 +764,7 @@ void BTFTypeTypeTag::completeType(BTFDebug &BDebug) {
     return;
   IsCompleted = true;
   BTFType.NameOff = BDebug.addString(Tag);
-  if (DTy) {
-    const DIType *ResolvedType = tryRemoveAtomicType(DTy->getBaseType());
-    if (!ResolvedType)
-      BTFType.Type = 0;
-    else
-      BTFType.Type = BDebug.getTypeId(*ResolvedType);
-  }
+  BTFType.Type = resolveTypeRef(BDebug, Base);
 }
 
 uint32_t BTFStringTable::addString(StringRef S) {
@@ -944,10 +923,9 @@ BTFDebug::genBTFTypeTags(const DIDerivedType &DTy,
     if (cast<MDString>(MD->getOperand(0))->getString() != "btf_type_tag")
       continue;
     StringRef Tag = cast<MDString>(MD->getOperand(1))->getString();
-    if (BaseTypeId)
-      TagId = addType(std::make_unique<BTFTypeTypeTag>(*BaseTypeId, Tag));
-    else
-      TagId = addType(std::make_unique<BTFTypeTypeTag>(&DTy, Tag));
+    BTFTypeRef Base =
+        BaseTypeId ? BTFTypeRef(*BaseTypeId) : getBaseTypeRef(DTy);
+    TagId = addType(std::make_unique<BTFTypeTypeTag>(Base, Tag));
     BaseTypeId = TagId;
   }
   return TagId;
@@ -1151,36 +1129,31 @@ std::optional<uint32_t> BTFDebug::visitDerivedType(const DIDerivedType &DTy,
   if (Tag == dwarf::DW_TAG_member)
     return visitTypeEntry(DTy.getBaseType(), Traversal::Member);
 
+  if (Tag != dwarf::DW_TAG_pointer_type && Tag != dwarf::DW_TAG_typedef &&
+      Tag != dwarf::DW_TAG_const_type && Tag != dwarf::DW_TAG_volatile_type &&
+      Tag != dwarf::DW_TAG_restrict_type)
+    return std::nullopt;
+
   Mode = getBaseTraversal(DTy, Mode);
   if (Mode == Traversal::BehindPointer) {
     if (const auto *Base = getForwardDeclCandidate(DTy.getBaseType())) {
       // A later use by value may still provide the full definition.
-      auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, true);
+      auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, std::nullopt);
       FixupDerivedTypes[Base].emplace_back(&DTy, TypeEntry.get());
       return addType(std::move(TypeEntry), DTy);
     }
   }
 
-  uint32_t TypeId;
+  BTFTypeRef Base = getBaseTypeRef(DTy);
   if (Tag == dwarf::DW_TAG_pointer_type || Tag == dwarf::DW_TAG_typedef) {
-    if (auto TagId = genBTFTypeTags(DTy)) {
-      auto TypeDEntry =
-          std::make_unique<BTFTypeDerived>(*TagId, Tag, DTy.getName());
-      TypeId = addType(std::move(TypeDEntry), DTy);
-    } else {
-      auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, false);
-      TypeId = addType(std::move(TypeEntry), DTy);
-    }
-    if (Tag == dwarf::DW_TAG_typedef)
-      processDeclAnnotations(DTy.getAnnotations(), TypeId, -1);
-  } else if (Tag == dwarf::DW_TAG_const_type ||
-             Tag == dwarf::DW_TAG_volatile_type ||
-             Tag == dwarf::DW_TAG_restrict_type) {
-    auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, false);
-    TypeId = addType(std::move(TypeEntry), DTy);
-  } else {
-    return std::nullopt;
+    if (auto TagId = genBTFTypeTags(DTy))
+      Base = *TagId;
   }
+
+  const uint32_t TypeId =
+      addType(std::make_unique<BTFTypeDerived>(DTy, Base), DTy);
+  if (Tag == dwarf::DW_TAG_typedef)
+    processDeclAnnotations(DTy.getAnnotations(), TypeId, -1);
 
   visitTypeEntry(DTy.getBaseType(), Mode);
   return TypeId;
