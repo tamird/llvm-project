@@ -51,7 +51,6 @@ public:
   BTFTypeBase() : IsCompleted(false) {}
   virtual ~BTFTypeBase() = default;
   void setId(uint32_t Id) { this->Id = Id; }
-  uint32_t getId() { return Id; }
   uint32_t roundupToBytes(uint32_t NumBits) { return (NumBits + 7) >> 3; }
   /// Get the size of this BTF type entry.
   virtual uint32_t getSize() { return BTF::CommonTypeSize; }
@@ -142,7 +141,6 @@ public:
   }
   void completeType(BTFDebug &BDebug) override;
   void emitType(MCStreamer &OS) override;
-  std::string getName();
 };
 
 /// Handle function pointer.
@@ -315,10 +313,13 @@ class BTFDebug : public DebugHandlerBase {
   StringMap<std::vector<std::string>> FileContent;
   std::map<std::string, std::unique_ptr<BTFKindDataSec>, std::less<>>
       DataSecEntries;
-  std::vector<BTFTypeStruct *> StructTypes;
+  StringMap<uint32_t> StructTypeIds;
   std::map<const GlobalVariable *, std::pair<int64_t, uint32_t>> PatchImms;
-  std::map<const DICompositeType *,
-           std::vector<std::pair<const DIDerivedType *, BTFTypeDerived *>>>
+  struct PointeeFixup {
+    const DIDerivedType &Type;
+    BTFTypeDerived &Record;
+  };
+  std::map<const DICompositeType *, std::vector<PointeeFixup>>
       FixupDerivedTypes;
   std::set<const Function *>ProtoFunctions;
 

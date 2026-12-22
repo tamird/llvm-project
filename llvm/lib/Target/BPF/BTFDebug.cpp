@@ -593,8 +593,6 @@ void BTFTypeStruct::emitType(MCStreamer &OS) {
   }
 }
 
-std::string BTFTypeStruct::getName() { return std::string(STy->getName()); }
-
 /// The Func kind represents both subprogram and pointee of function
 /// pointers. If the FuncName is empty, it represents a pointee of function
 /// pointer. Otherwise, it represents a subprogram. The func arg names
@@ -970,8 +968,11 @@ std::optional<uint32_t> BTFDebug::visitStructType(const DICompositeType &CTy,
 
   auto TypeEntry = std::make_unique<BTFTypeStruct>(&CTy, Elements, IsStruct,
                                                    HasBitField, VLen);
-  StructTypes.push_back(TypeEntry.get());
   const uint32_t TypeId = addType(std::move(TypeEntry), CTy);
+
+  // Preserve the first definition when multiple records share a name.
+  if (!CTy.getName().empty())
+    StructTypeIds.try_emplace(CTy.getName(), TypeId);
 
   // Check struct/union annotations
   processDeclAnnotations(CTy.getAnnotations(), TypeId, -1);
@@ -1139,7 +1140,7 @@ std::optional<uint32_t> BTFDebug::visitDerivedType(const DIDerivedType &DTy,
     if (const auto *Base = getForwardDeclCandidate(DTy.getBaseType())) {
       // A later use by value may still provide the full definition.
       auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, std::nullopt);
-      FixupDerivedTypes[Base].emplace_back(&DTy, TypeEntry.get());
+      FixupDerivedTypes[Base].push_back({DTy, *TypeEntry});
       return addType(std::move(TypeEntry), DTy);
     }
   }
@@ -1962,32 +1963,17 @@ void BTFDebug::endModule() {
   for (auto &DataSec : DataSecEntries)
     addType(std::move(DataSec.second));
 
-  // Fixups
-  for (auto &Fixup : FixupDerivedTypes) {
-    const DICompositeType *CTy = Fixup.first;
-    StringRef TypeName = CTy->getName();
-    bool IsUnion = CTy->getTag() == dwarf::DW_TAG_union_type;
-
-    // Search through struct types
-    uint32_t StructTypeId = 0;
-    for (const auto &StructType : StructTypes) {
-      if (StructType->getName() == TypeName) {
-        StructTypeId = StructType->getId();
-        break;
-      }
-    }
-
-    if (StructTypeId == 0) {
-      auto FwdTypeEntry = std::make_unique<BTFTypeFwd>(TypeName, IsUnion);
-      StructTypeId = addType(std::move(FwdTypeEntry));
-    }
-
-    for (auto &TypeInfo : Fixup.second) {
-      const DIDerivedType *DTy = TypeInfo.first;
-      BTFTypeDerived *BDType = TypeInfo.second;
-
-      auto TagId = genBTFTypeTags(*DTy, StructTypeId);
-      BDType->setPointeeType(TagId.value_or(StructTypeId));
+  for (const auto &[CTy, Fixups] : FixupDerivedTypes) {
+    StringRef Name = CTy->getName();
+    auto It = StructTypeIds.find(Name);
+    const uint32_t Id =
+        It != StructTypeIds.end()
+            ? It->second
+            : addType(std::make_unique<BTFTypeFwd>(
+                  Name, CTy->getTag() == dwarf::DW_TAG_union_type));
+    for (const PointeeFixup &Fixup : Fixups) {
+      auto TagId = genBTFTypeTags(Fixup.Type, Id);
+      Fixup.Record.setPointeeType(TagId.value_or(Id));
     }
   }
 
