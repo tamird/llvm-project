@@ -929,43 +929,28 @@ uint32_t BTFDebug::processDISubprogram(
 }
 
 /// Generate btf_type_tag chains.
-int BTFDebug::genBTFTypeTags(const DIDerivedType *DTy, int BaseTypeId) {
-  SmallVector<const MDString *, 4> MDStrs;
-  DINodeArray Annots = DTy->getAnnotations();
-  if (Annots) {
-    // For type with "int __tag1 __tag2 *p", the MDStrs will have
-    // content: [__tag1, __tag2].
-    for (const Metadata *Annotations : Annots->operands()) {
-      const MDNode *MD = cast<MDNode>(Annotations);
-      const MDString *Name = cast<MDString>(MD->getOperand(0));
-      if (Name->getString() != "btf_type_tag")
-        continue;
-      MDStrs.push_back(cast<MDString>(MD->getOperand(1)));
-    }
+std::optional<uint32_t>
+BTFDebug::genBTFTypeTags(const DIDerivedType &DTy,
+                         std::optional<uint32_t> BaseTypeId) {
+  DINodeArray Annots = DTy.getAnnotations();
+  if (!Annots)
+    return std::nullopt;
+
+  // For "int __tag1 __tag2 *p", emit __tag1 first so that the resulting
+  // chain is PTR -> __tag2 -> __tag1 -> BaseType.
+  std::optional<uint32_t> TagId;
+  for (const Metadata *Annotation : Annots->operands()) {
+    const auto *MD = cast<MDNode>(Annotation);
+    if (cast<MDString>(MD->getOperand(0))->getString() != "btf_type_tag")
+      continue;
+    StringRef Tag = cast<MDString>(MD->getOperand(1))->getString();
+    if (BaseTypeId)
+      TagId = addType(std::make_unique<BTFTypeTypeTag>(*BaseTypeId, Tag));
+    else
+      TagId = addType(std::make_unique<BTFTypeTypeTag>(&DTy, Tag));
+    BaseTypeId = TagId;
   }
-
-  if (MDStrs.size() == 0)
-    return -1;
-
-  // With MDStrs [__tag1, __tag2], the output type chain looks like
-  //   PTR -> __tag2 -> __tag1 -> BaseType
-  // In the below, we construct BTF types with the order of __tag1, __tag2
-  // and PTR.
-  unsigned TmpTypeId;
-  std::unique_ptr<BTFTypeTypeTag> TypeEntry;
-  if (BaseTypeId >= 0)
-    TypeEntry =
-        std::make_unique<BTFTypeTypeTag>(BaseTypeId, MDStrs[0]->getString());
-  else
-    TypeEntry = std::make_unique<BTFTypeTypeTag>(DTy, MDStrs[0]->getString());
-  TmpTypeId = addType(std::move(TypeEntry));
-
-  for (unsigned I = 1; I < MDStrs.size(); I++) {
-    const MDString *Value = MDStrs[I];
-    TypeEntry = std::make_unique<BTFTypeTypeTag>(TmpTypeId, Value->getString());
-    TmpTypeId = addType(std::move(TypeEntry));
-  }
-  return TmpTypeId;
+  return TagId;
 }
 
 /// Handle structure/union types.
@@ -1184,10 +1169,9 @@ std::optional<uint32_t> BTFDebug::visitDerivedType(const DIDerivedType &DTy,
 
   uint32_t TypeId;
   if (Tag == dwarf::DW_TAG_pointer_type || Tag == dwarf::DW_TAG_typedef) {
-    int TmpTypeId = genBTFTypeTags(&DTy, -1);
-    if (TmpTypeId >= 0) {
+    if (auto TagId = genBTFTypeTags(DTy)) {
       auto TypeDEntry =
-          std::make_unique<BTFTypeDerived>(TmpTypeId, Tag, DTy.getName());
+          std::make_unique<BTFTypeDerived>(*TagId, Tag, DTy.getName());
       TypeId = addType(std::move(TypeDEntry), DTy);
     } else {
       auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, false);
@@ -2075,11 +2059,8 @@ void BTFDebug::endModule() {
       const DIDerivedType *DTy = TypeInfo.first;
       BTFTypeDerived *BDType = TypeInfo.second;
 
-      int TmpTypeId = genBTFTypeTags(DTy, StructTypeId);
-      if (TmpTypeId >= 0)
-        BDType->setPointeeType(TmpTypeId);
-      else
-        BDType->setPointeeType(StructTypeId);
+      auto TagId = genBTFTypeTags(*DTy, StructTypeId);
+      BDType->setPointeeType(TagId.value_or(StructTypeId));
     }
   }
 

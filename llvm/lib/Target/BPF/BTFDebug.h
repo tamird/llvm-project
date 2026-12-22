@@ -378,12 +378,12 @@ class BTFDebug : public DebugHandlerBase {
       const DISubprogram *SP, uint32_t ProtoTypeId, uint8_t Scope,
       const SmallDenseMap<uint32_t, uint32_t> *ArgIndexMap = nullptr);
 
-  /// Generate BTF type_tag's. If BaseTypeId is nonnegative, the last
-  /// BTF type_tag in the chain points to BaseTypeId. Otherwise, it points to
-  /// the base type of DTy. Return the type id of the first BTF type_tag
-  /// in the chain. If no type_tag's are generated, a negative value
-  /// is returned.
-  int genBTFTypeTags(const DIDerivedType *DTy, int BaseTypeId);
+  /// Build the tag chain from the base outwards. If the base ID is
+  /// unknown, resolve it from DTy during completion. Return the outermost
+  /// tag ID, or no ID if the type has no tags.
+  std::optional<uint32_t>
+  genBTFTypeTags(const DIDerivedType &DTy,
+                 std::optional<uint32_t> BaseTypeId = std::nullopt);
 
   /// Generate one field relocation record.
   void generatePatchImmReloc(const MCSymbol *ORSym, uint32_t RootId,
