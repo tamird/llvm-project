@@ -398,11 +398,10 @@ void BTFTypeInt::emitType(MCStreamer &OS) {
   OS.emitInt32(IntVal);
 }
 
-BTFTypeEnum::BTFTypeEnum(const DICompositeType *ETy, uint32_t VLen,
-    bool IsSigned) : ETy(ETy) {
+BTFTypeEnum::BTFTypeEnum(const DICompositeType &ETy, bool IsSigned) : ETy(ETy) {
   Kind = BTF::BTF_KIND_ENUM;
-  BTFType.Info = IsSigned << 31 | Kind << 24 | VLen;
-  BTFType.Size = roundupToBytes(ETy->getSizeInBits());
+  BTFType.Info = IsSigned << 31 | Kind << 24 | ETy.getElements().size();
+  BTFType.Size = roundupToBytes(ETy.getSizeInBits());
 }
 
 void BTFTypeEnum::completeType(BTFDebug &BDebug) {
@@ -410,9 +409,9 @@ void BTFTypeEnum::completeType(BTFDebug &BDebug) {
     return;
   IsCompleted = true;
 
-  BTFType.NameOff = BDebug.addString(ETy->getName());
+  BTFType.NameOff = BDebug.addString(ETy.getName());
 
-  DINodeArray Elements = ETy->getElements();
+  DINodeArray Elements = ETy.getElements();
   for (const auto Element : Elements) {
     const auto *Enum = cast<DIEnumerator>(Element);
 
@@ -437,11 +436,11 @@ void BTFTypeEnum::emitType(MCStreamer &OS) {
   }
 }
 
-BTFTypeEnum64::BTFTypeEnum64(const DICompositeType *ETy, uint32_t VLen,
-    bool IsSigned) : ETy(ETy) {
+BTFTypeEnum64::BTFTypeEnum64(const DICompositeType &ETy, bool IsSigned)
+    : ETy(ETy) {
   Kind = BTF::BTF_KIND_ENUM64;
-  BTFType.Info = IsSigned << 31 | Kind << 24 | VLen;
-  BTFType.Size = roundupToBytes(ETy->getSizeInBits());
+  BTFType.Info = IsSigned << 31 | Kind << 24 | ETy.getElements().size();
+  BTFType.Size = roundupToBytes(ETy.getSizeInBits());
 }
 
 void BTFTypeEnum64::completeType(BTFDebug &BDebug) {
@@ -449,9 +448,9 @@ void BTFTypeEnum64::completeType(BTFDebug &BDebug) {
     return;
   IsCompleted = true;
 
-  BTFType.NameOff = BDebug.addString(ETy->getName());
+  BTFType.NameOff = BDebug.addString(ETy.getName());
 
-  DINodeArray Elements = ETy->getElements();
+  DINodeArray Elements = ETy.getElements();
   for (const auto Element : Elements) {
     const auto *Enum = cast<DIEnumerator>(Element);
 
@@ -509,15 +508,22 @@ void BTFTypeArray::emitType(MCStreamer &OS) {
   OS.emitInt32(ArrayInfo.Nelems);
 }
 
-/// Represent either a struct or a union.
-BTFTypeStruct::BTFTypeStruct(const DICompositeType *STy,
-                             ArrayRef<const DINode *> Elements, bool IsStruct,
-                             bool HasBitField, uint32_t Vlen)
+// DI stores a variant part's discriminator separately. BTF represents it
+// as the first member of a union, followed by the overlapping variants.
+static const DIDerivedType *getBTFDiscriminator(const DICompositeType &Ty) {
+  return Ty.getTag() == dwarf::DW_TAG_variant_part ? Ty.getDiscriminator()
+                                                   : nullptr;
+}
+
+BTFTypeStruct::BTFTypeStruct(const DICompositeType &STy,
+                             ArrayRef<const DINode *> Elements,
+                             bool HasBitField)
     : STy(STy), Elements(Elements.begin(), Elements.end()),
       HasBitField(HasBitField) {
-  Kind = IsStruct ? BTF::BTF_KIND_STRUCT : BTF::BTF_KIND_UNION;
-  BTFType.Size = roundupToBytes(STy->getSizeInBits());
-  BTFType.Info = (HasBitField << 31) | (Kind << 24) | Vlen;
+  Kind = STy.getTag() == dwarf::DW_TAG_structure_type ? BTF::BTF_KIND_STRUCT
+                                                      : BTF::BTF_KIND_UNION;
+  BTFType.Size = roundupToBytes(STy.getSizeInBits());
+  BTFType.Info = (HasBitField << 31) | (Kind << 24);
 }
 
 void BTFTypeStruct::completeType(BTFDebug &BDebug) {
@@ -525,28 +531,15 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
     return;
   IsCompleted = true;
 
-  BTFType.NameOff = BDebug.addString(STy->getName());
+  BTFType.NameOff = BDebug.addString(STy.getName());
 
-  if (STy->getTag() == dwarf::DW_TAG_variant_part) {
-    // Variant parts might have a discriminator, which has its own memory
-    // location, and variants, which share the memory location afterwards. LLVM
-    // DI doesn't consider discriminator as an element and instead keeps
-    // it as a separate reference.
-    // To keep BTF simple, let's represent the structure as an union with
-    // discriminator as the first element.
-    // The offsets inside variant types are already handled correctly in the
-    // DI.
-    const auto *DTy = STy->getDiscriminator();
-    if (DTy) {
-      struct BTF::BTFMember Discriminator;
-
-      Discriminator.NameOff = BDebug.addString(DTy->getName());
-      Discriminator.Offset = DTy->getOffsetInBits();
-      const auto *BaseTy = DTy->getBaseType();
-      Discriminator.Type = BaseTy ? BDebug.getTypeId(*BaseTy) : 0;
-
-      Members.push_back(Discriminator);
-    }
+  if (const auto *DTy = getBTFDiscriminator(STy)) {
+    struct BTF::BTFMember Discriminator;
+    Discriminator.NameOff = BDebug.addString(DTy->getName());
+    Discriminator.Offset = DTy->getOffsetInBits();
+    const auto *BaseTy = DTy->getBaseType();
+    Discriminator.Type = BaseTy ? BDebug.getTypeId(*BaseTy) : 0;
+    Members.push_back(Discriminator);
   }
 
   // Add struct/union members.
@@ -581,6 +574,7 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
     }
     Members.push_back(BTFMember);
   }
+  BTFType.Info |= Members.size();
 }
 
 void BTFTypeStruct::emitType(MCStreamer &OS) {
@@ -930,8 +924,7 @@ BTFDebug::genBTFTypeTags(const DIDerivedType &DTy,
 }
 
 /// Handle structure/union types.
-std::optional<uint32_t> BTFDebug::visitStructType(const DICompositeType &CTy,
-                                                  bool IsStruct) {
+std::optional<uint32_t> BTFDebug::visitStructType(const DICompositeType &CTy) {
   DINodeArray DIElements = CTy.getElements();
   SmallVector<const DINode *, 8> Elements(DIElements.begin(), DIElements.end());
   // Structure elements must have nondecreasing offsets in BTF. Preserve DI
@@ -940,18 +933,10 @@ std::optional<uint32_t> BTFDebug::visitStructType(const DICompositeType &CTy,
     llvm::stable_sort(Elements, [](const DINode *LHS, const DINode *RHS) {
       return getBTFRecordElementOffset(LHS) < getBTFRecordElementOffset(RHS);
     });
-  uint32_t VLen = Elements.size();
-  // Variant parts might have a discriminator. LLVM DI doesn't consider it as
-  // an element and instead keeps it as a separate reference. But we represent
-  // it as an element in BTF.
-  if (CTy.getTag() == dwarf::DW_TAG_variant_part) {
-    const auto *DTy = CTy.getDiscriminator();
-    if (DTy) {
-      visitTypeEntry(DTy);
-      VLen++;
-    }
-  }
-  if (VLen > BTF::MAX_VLEN)
+  const auto *Discriminator = getBTFDiscriminator(CTy);
+  if (Discriminator)
+    visitTypeEntry(Discriminator);
+  if (Elements.size() + (Discriminator != nullptr) > BTF::MAX_VLEN)
     return std::nullopt;
 
   // Check whether we have any bitfield members or not
@@ -966,8 +951,7 @@ std::optional<uint32_t> BTFDebug::visitStructType(const DICompositeType &CTy,
     }
   }
 
-  auto TypeEntry = std::make_unique<BTFTypeStruct>(&CTy, Elements, IsStruct,
-                                                   HasBitField, VLen);
+  auto TypeEntry = std::make_unique<BTFTypeStruct>(CTy, Elements, HasBitField);
   const uint32_t TypeId = addType(std::move(TypeEntry), CTy);
 
   // Preserve the first definition when multiple records share a name.
@@ -1070,9 +1054,9 @@ std::optional<uint32_t> BTFDebug::visitEnumType(const DICompositeType &CTy) {
 
   // No need to visit the base type as BTF does not encode it.
   if (NumBits <= 32)
-    return addType(std::make_unique<BTFTypeEnum>(&CTy, VLen, IsSigned), CTy);
+    return addType(std::make_unique<BTFTypeEnum>(CTy, IsSigned), CTy);
   assert(NumBits == 64);
-  return addType(std::make_unique<BTFTypeEnum64>(&CTy, VLen, IsSigned), CTy);
+  return addType(std::make_unique<BTFTypeEnum64>(CTy, IsSigned), CTy);
 }
 
 /// Handle structure/union forward declarations.
@@ -1092,7 +1076,7 @@ BTFDebug::visitCompositeType(const DICompositeType &CTy) {
     // Handle forward declaration differently as it does not have members.
     if (CTy.isForwardDecl())
       return visitFwdDeclType(CTy, Tag == dwarf::DW_TAG_union_type);
-    return visitStructType(CTy, Tag == dwarf::DW_TAG_structure_type);
+    return visitStructType(CTy);
   case dwarf::DW_TAG_array_type:
     return visitArrayType(CTy);
   case dwarf::DW_TAG_enumeration_type:

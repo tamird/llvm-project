@@ -103,11 +103,11 @@ public:
 
 /// Handle enumerate type.
 class BTFTypeEnum : public BTFTypeBase {
-  const DICompositeType *ETy;
+  const DICompositeType &ETy;
   std::vector<struct BTF::BTFEnum> EnumValues;
 
 public:
-  BTFTypeEnum(const DICompositeType *ETy, uint32_t NumValues, bool IsSigned);
+  BTFTypeEnum(const DICompositeType &ETy, bool IsSigned);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + EnumValues.size() * BTF::BTFEnumSize;
   }
@@ -128,14 +128,14 @@ public:
 
 /// Handle struct/union type.
 class BTFTypeStruct : public BTFTypeBase {
-  const DICompositeType *STy;
+  const DICompositeType &STy;
   std::vector<const DINode *> Elements;
   bool HasBitField;
   std::vector<struct BTF::BTFMember> Members;
 
 public:
-  BTFTypeStruct(const DICompositeType *STy, ArrayRef<const DINode *> Elements,
-                bool IsStruct, bool HasBitField, uint32_t NumMembers);
+  BTFTypeStruct(const DICompositeType &STy, ArrayRef<const DINode *> Elements,
+                bool HasBitField);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + Members.size() * BTF::BTFMemberSize;
   }
@@ -230,11 +230,11 @@ public:
 
 /// Handle 64-bit enumerate type.
 class BTFTypeEnum64 : public BTFTypeBase {
-  const DICompositeType *ETy;
+  const DICompositeType &ETy;
   std::vector<struct BTF::BTFEnum64> EnumValues;
 
 public:
-  BTFTypeEnum64(const DICompositeType *ETy, uint32_t NumValues, bool IsSigned);
+  BTFTypeEnum64(const DICompositeType &ETy, bool IsSigned);
   uint32_t getSize() override {
     return BTFTypeBase::getSize() + EnumValues.size() * BTF::BTFEnum64Size;
   }
@@ -343,8 +343,7 @@ class BTFDebug : public DebugHandlerBase {
                       bool VoidReturn = false);
   uint32_t visitFwdDeclType(const DICompositeType &CTy, bool IsUnion);
   std::optional<uint32_t> visitCompositeType(const DICompositeType &CTy);
-  std::optional<uint32_t> visitStructType(const DICompositeType &CTy,
-                                          bool IsStruct);
+  std::optional<uint32_t> visitStructType(const DICompositeType &CTy);
   uint32_t visitArrayType(const DICompositeType &CTy);
   std::optional<uint32_t> visitEnumType(const DICompositeType &CTy);
   std::optional<uint32_t> visitDerivedType(const DIDerivedType &DTy,
