@@ -338,7 +338,7 @@ void BTFTypeDerived::completeType(BTFDebug &BDebug) {
 
   // A pointer, qualifier, or typedef can refer to void.
   const DIType *Base = tryRemoveAtomicType(DTy->getBaseType());
-  BTFType.Type = Base ? BDebug.getTypeId(Base) : 0;
+  BTFType.Type = Base ? BDebug.getTypeId(*Base) : 0;
 }
 
 void BTFTypeDerived::emitType(MCStreamer &OS) { BTFTypeBase::emitType(OS); }
@@ -551,7 +551,7 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
       Discriminator.NameOff = BDebug.addString(DTy->getName());
       Discriminator.Offset = DTy->getOffsetInBits();
       const auto *BaseTy = DTy->getBaseType();
-      Discriminator.Type = BDebug.getTypeId(BaseTy);
+      Discriminator.Type = BaseTy ? BDebug.getTypeId(*BaseTy) : 0;
 
       Members.push_back(Discriminator);
     }
@@ -573,7 +573,7 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
         BTFMember.Offset = DDTy->getOffsetInBits();
       }
       const auto *BaseTy = tryRemoveAtomicType(DDTy->getBaseType());
-      BTFMember.Type = BDebug.getTypeId(BaseTy);
+      BTFMember.Type = BaseTy ? BDebug.getTypeId(*BaseTy) : 0;
       break;
     }
     case dwarf::DW_TAG_variant_part: {
@@ -581,7 +581,7 @@ void BTFTypeStruct::completeType(BTFDebug &BDebug) {
 
       BTFMember.NameOff = BDebug.addString(DCTy->getName());
       BTFMember.Offset = DCTy->getOffsetInBits();
-      BTFMember.Type = BDebug.getTypeId(DCTy);
+      BTFMember.Type = BDebug.getTypeId(*DCTy);
       break;
     }
     default:
@@ -630,7 +630,7 @@ void BTFTypeFuncProto::completeType(BTFDebug &BDebug) {
     BTFType.Type = 0;
   } else {
     auto RetType = tryRemoveAtomicType(Elements[0]);
-    BTFType.Type = RetType ? BDebug.getTypeId(RetType) : 0;
+    BTFType.Type = RetType ? BDebug.getTypeId(*RetType) : 0;
   }
   BTFType.NameOff = 0;
 
@@ -641,7 +641,7 @@ void BTFTypeFuncProto::completeType(BTFDebug &BDebug) {
       auto It = FuncArgNames.find(I);
       Param.NameOff =
           It != FuncArgNames.end() ? BDebug.addString(It->second) : 0;
-      Param.Type = BDebug.getTypeId(Element);
+      Param.Type = BDebug.getTypeId(*Element);
     } else {
       Param.NameOff = 0;
       Param.Type = 0;
@@ -784,7 +784,7 @@ void BTFTypeTypeTag::completeType(BTFDebug &BDebug) {
     if (!ResolvedType)
       BTFType.Type = 0;
     else
-      BTFType.Type = BDebug.getTypeId(ResolvedType);
+      BTFType.Type = BDebug.getTypeId(*ResolvedType);
   }
 }
 
@@ -810,17 +810,15 @@ BTFDebug::BTFDebug(AsmPrinter *AP)
 }
 
 uint32_t BTFDebug::addType(std::unique_ptr<BTFTypeBase> TypeEntry,
-                           const DIType *Ty) {
-  TypeEntry->setId(TypeEntries.size() + 1);
-  uint32_t Id = TypeEntry->getId();
-  DIToIdMap[Ty] = Id;
-  TypeEntries.push_back(std::move(TypeEntry));
+                           const DIType &Ty) {
+  const uint32_t Id = addType(std::move(TypeEntry));
+  DIToIdMap.insert_or_assign(&Ty, Id);
   return Id;
 }
 
 uint32_t BTFDebug::addType(std::unique_ptr<BTFTypeBase> TypeEntry) {
-  TypeEntry->setId(TypeEntries.size() + 1);
-  uint32_t Id = TypeEntry->getId();
+  const uint32_t Id = TypeEntries.size() + 1;
+  TypeEntry->setId(Id);
   TypeEntries.push_back(std::move(TypeEntry));
   return Id;
 }
@@ -849,7 +847,7 @@ void BTFDebug::visitBasicType(const DIBasicType *BTy, uint32_t &TypeId) {
     return;
   }
 
-  TypeId = addType(std::move(TypeEntry), BTy);
+  TypeId = addType(std::move(TypeEntry), *BTy);
 }
 
 /// Handle subprogram or subroutine types.
@@ -874,7 +872,7 @@ void BTFDebug::visitSubroutineType(
   if (ForSubprog)
     TypeId = addType(std::move(TypeEntry)); // For subprogram
   else
-    TypeId = addType(std::move(TypeEntry), STy); // For func ptr
+    TypeId = addType(std::move(TypeEntry), *STy); // For func ptr
 
   // Visit return type and func arg types.
   if (!VoidReturn) {
@@ -1012,7 +1010,7 @@ void BTFDebug::visitStructType(const DICompositeType *CTy, bool IsStruct,
   auto TypeEntry = std::make_unique<BTFTypeStruct>(CTy, Elements, IsStruct,
                                                    HasBitField, VLen);
   StructTypes.push_back(TypeEntry.get());
-  TypeId = addType(std::move(TypeEntry), CTy);
+  TypeId = addType(std::move(TypeEntry), *CTy);
 
   // Check struct/union annotations
   processDeclAnnotations(CTy->getAnnotations(), TypeId, -1);
@@ -1077,7 +1075,8 @@ void BTFDebug::visitArrayType(const DICompositeType *CTy, uint32_t &TypeId) {
   // Rust and other languages may omit the dimensions of a zero-length array.
   const uint32_t OuterCount =
       Elements.empty() ? 0 : getBTFArrayLength(Elements[0], OS.getContext());
-  TypeId = addType(std::make_unique<BTFTypeArray>(ElemTypeId, OuterCount), CTy);
+  TypeId =
+      addType(std::make_unique<BTFTypeArray>(ElemTypeId, OuterCount), *CTy);
 
   // The IR does not have a type for array index while BTF wants one.
   // So create an array index type if there is none.
@@ -1108,11 +1107,11 @@ void BTFDebug::visitEnumType(const DICompositeType *CTy, uint32_t &TypeId) {
 
   if (NumBits <= 32) {
     auto TypeEntry = std::make_unique<BTFTypeEnum>(CTy, VLen, IsSigned);
-    TypeId = addType(std::move(TypeEntry), CTy);
+    TypeId = addType(std::move(TypeEntry), *CTy);
   } else {
     assert(NumBits == 64);
     auto TypeEntry = std::make_unique<BTFTypeEnum64>(CTy, VLen, IsSigned);
-    TypeId = addType(std::move(TypeEntry), CTy);
+    TypeId = addType(std::move(TypeEntry), *CTy);
   }
   // No need to visit base type as BTF does not encode it.
 }
@@ -1121,7 +1120,7 @@ void BTFDebug::visitEnumType(const DICompositeType *CTy, uint32_t &TypeId) {
 void BTFDebug::visitFwdDeclType(const DICompositeType *CTy, bool IsUnion,
                                 uint32_t &TypeId) {
   auto TypeEntry = std::make_unique<BTFTypeFwd>(CTy->getName(), IsUnion);
-  TypeId = addType(std::move(TypeEntry), CTy);
+  TypeId = addType(std::move(TypeEntry), *CTy);
 }
 
 /// Handle structure, union, array and enumeration types.
@@ -1185,7 +1184,7 @@ void BTFDebug::visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
         auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, Tag, true);
         auto &Fixup = FixupDerivedTypes[cast<DICompositeType>(Base)];
         Fixup.push_back(std::make_pair(DTy, TypeEntry.get()));
-        TypeId = addType(std::move(TypeEntry), DTy);
+        TypeId = addType(std::move(TypeEntry), *DTy);
         return;
       }
     }
@@ -1196,10 +1195,10 @@ void BTFDebug::visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
     if (TmpTypeId >= 0) {
       auto TypeDEntry =
           std::make_unique<BTFTypeDerived>(TmpTypeId, Tag, DTy->getName());
-      TypeId = addType(std::move(TypeDEntry), DTy);
+      TypeId = addType(std::move(TypeDEntry), *DTy);
     } else {
       auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, Tag, false);
-      TypeId = addType(std::move(TypeEntry), DTy);
+      TypeId = addType(std::move(TypeEntry), *DTy);
     }
     if (Tag == dwarf::DW_TAG_typedef)
       processDeclAnnotations(DTy->getAnnotations(), TypeId, -1);
@@ -1207,7 +1206,7 @@ void BTFDebug::visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
              Tag == dwarf::DW_TAG_volatile_type ||
              Tag == dwarf::DW_TAG_restrict_type) {
     auto TypeEntry = std::make_unique<BTFTypeDerived>(DTy, Tag, false);
-    TypeId = addType(std::move(TypeEntry), DTy);
+    TypeId = addType(std::move(TypeEntry), *DTy);
   } else if (Tag != dwarf::DW_TAG_member) {
     return;
   }
@@ -1231,8 +1230,10 @@ void BTFDebug::visitDerivedType(const DIDerivedType *DTy, uint32_t &TypeId,
 void BTFDebug::visitTypeEntry(const DIType *Ty, uint32_t &TypeId,
                               bool CheckPointer, bool SeenPointer) {
   TypeId = 0;
-  if (!Ty || DIToIdMap.find(Ty) != DIToIdMap.end()) {
-    TypeId = DIToIdMap[Ty];
+  if (!Ty)
+    return;
+  if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end()) {
+    TypeId = It->second;
 
     // To handle the case like the following:
     //    struct t;
@@ -1263,7 +1264,7 @@ void BTFDebug::visitTypeEntry(const DIType *Ty, uint32_t &TypeId,
     // We will traverse const/ptr/volatile which already have corresponding
     // BTF types and generate type for 'struct' which might be in Fixup
     // state.
-    if (Ty && (!CheckPointer || !SeenPointer)) {
+    if (!CheckPointer || !SeenPointer) {
       if (const auto *DTy = dyn_cast<DIDerivedType>(Ty)) {
         while (DTy) {
           const DIType *BaseTy = DTy->getBaseType();
@@ -1309,7 +1310,7 @@ void BTFDebug::visitTypeEntry(const DIType *Ty, uint32_t &TypeId,
 
   // Record ID zero for error recovery so subsequent visits and references
   // to the same type resolve without another diagnostic.
-  DIToIdMap[Ty] = 0;
+  DIToIdMap.try_emplace(Ty, 0);
   SmallString<128> Message("unsupported BTF type");
   if (StringRef Name = Ty->getName(); !Name.empty())
     raw_svector_ostream(Message) << " '" << Name << "'";
@@ -1322,8 +1323,12 @@ void BTFDebug::visitTypeEntry(const DIType *Ty) {
 }
 
 void BTFDebug::visitMapDefType(const DIType *Ty, uint32_t &TypeId) {
-  if (!Ty || DIToIdMap.find(Ty) != DIToIdMap.end()) {
-    TypeId = DIToIdMap[Ty];
+  if (!Ty) {
+    TypeId = 0;
+    return;
+  }
+  if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end()) {
+    TypeId = It->second;
     return;
   }
 

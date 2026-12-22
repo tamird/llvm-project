@@ -320,7 +320,7 @@ class BTFDebug : public DebugHandlerBase {
   /// Add types to TypeEntries.
   /// @{
   /// Add types to TypeEntries and DIToIdMap.
-  uint32_t addType(std::unique_ptr<BTFTypeBase> TypeEntry, const DIType *Ty);
+  uint32_t addType(std::unique_ptr<BTFTypeBase> TypeEntry, const DIType &Ty);
   /// Add types to TypeEntries only and return type id.
   uint32_t addType(std::unique_ptr<BTFTypeBase> TypeEntry);
   /// @}
@@ -427,11 +427,10 @@ public:
   size_t addString(StringRef S) { return StringTable.addString(S); }
 
   /// Get the type id for a particular DIType.
-  uint32_t getTypeId(const DIType *Ty) {
-    assert(Ty && "Invalid null Type");
-    assert(DIToIdMap.find(Ty) != DIToIdMap.end() &&
-           "DIType not added in the BDIToIdMap");
-    return DIToIdMap[Ty];
+  uint32_t getTypeId(const DIType &Ty) const {
+    auto It = DIToIdMap.find(&Ty);
+    assert(It != DIToIdMap.end() && "Missing BTF type ID");
+    return It == DIToIdMap.end() ? 0 : It->second;
   }
 
   /// Process beginning of an instruction.
