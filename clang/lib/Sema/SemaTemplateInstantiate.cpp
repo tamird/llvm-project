@@ -2582,7 +2582,7 @@ bool TemplateInstantiator::TransformFunctionTypeParams(
   // The attributes were deferred in this scope itself, so there is nothing to
   // free on failure.
   assert(
-      llvm::all_of(LateAttrs, [&](const Sema::LateInstantiatedAttribute &LA) {
+      llvm::all_of(LateAttrs, [&](const Sema::LateInstantiatedAttrs &LA) {
         return LA.Scope == Scope;
       }));
   if (Failed)
@@ -2594,10 +2594,9 @@ bool TemplateInstantiator::TransformFunctionTypeParams(
   if (FunctionParmAttrs && It != Params.end() &&
       (*It)->getDeclContext() == FunctionOfParmAttrs) {
     // The prototype's scope ends with its substitution, so keep a copy.
-    for (const Sema::LateInstantiatedAttribute &LA : LateAttrs)
-      FunctionParmAttrs->push_back(Sema::LateInstantiatedAttribute(
-          LA.TmplAttr, LA.Scope->cloneScopes(FunctionParmAttrScope),
-          LA.NewDecl));
+    for (const Sema::LateInstantiatedAttrs &LA : LateAttrs)
+      FunctionParmAttrs->emplace_back(
+          LA.Pattern, LA.Scope->cloneScopes(FunctionParmAttrScope), LA.NewDecl);
     return false;
   }
   SemaRef.InstantiateLateAttrs(TemplateArgs, LateAttrs, Scope);
