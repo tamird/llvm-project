@@ -1123,49 +1123,43 @@ BTFDebug::visitCompositeType(const DICompositeType &CTy) {
   }
 }
 
-bool BTFDebug::IsForwardDeclCandidate(const DIType *Base) {
-  if (const auto *CTy = dyn_cast<DICompositeType>(Base)) {
-    auto CTag = CTy->getTag();
-    if ((CTag == dwarf::DW_TAG_structure_type ||
-         CTag == dwarf::DW_TAG_union_type) &&
-        !CTy->getName().empty() && !CTy->isForwardDecl())
-      return true;
-  }
-  return false;
+static const DICompositeType *getForwardDeclCandidate(const DIType *Base) {
+  const auto *CTy = dyn_cast_or_null<DICompositeType>(Base);
+  if (!CTy || CTy->getName().empty() || CTy->isForwardDecl())
+    return nullptr;
+  if (CTy->getTag() == dwarf::DW_TAG_structure_type ||
+      CTy->getTag() == dwarf::DW_TAG_union_type)
+    return CTy;
+  return nullptr;
+}
+
+// Only prune pointees reached through an unannotated member pointer.
+BTFDebug::Traversal BTFDebug::getBaseTraversal(const DIDerivedType &Ty,
+                                               Traversal Mode) {
+  if (Mode == Traversal::Member && Ty.getTag() == dwarf::DW_TAG_pointer_type &&
+      !Ty.getAnnotations())
+    return Traversal::BehindPointer;
+  return Mode;
 }
 
 /// Handle pointer, typedef, const, volatile, restrict and member types.
 std::optional<uint32_t> BTFDebug::visitDerivedType(const DIDerivedType &DTy,
-                                                   bool CheckPointer,
-                                                   bool SeenPointer) {
+                                                   Traversal Mode) {
   unsigned Tag = DTy.getTag();
-
   if (Tag == dwarf::DW_TAG_atomic_type)
-    return visitTypeEntry(DTy.getBaseType(), CheckPointer, SeenPointer);
+    return visitTypeEntry(DTy.getBaseType(), Mode);
+  if (Tag == dwarf::DW_TAG_member)
+    return visitTypeEntry(DTy.getBaseType(), Traversal::Member);
 
-  /// Try to avoid chasing pointees, esp. structure pointees which may
-  /// unnecessary bring in a lot of types.
-  if (CheckPointer && !SeenPointer) {
-    SeenPointer = Tag == dwarf::DW_TAG_pointer_type && !DTy.getAnnotations();
-  }
-
-  if (CheckPointer && SeenPointer) {
-    const DIType *Base = DTy.getBaseType();
-    if (Base) {
-      if (IsForwardDeclCandidate(Base)) {
-        /// Find a candidate, generate a fixup. Later on the struct/union
-        /// pointee type will be replaced with either a real type or
-        /// a forward declaration.
-        auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, true);
-        auto &Fixup = FixupDerivedTypes[cast<DICompositeType>(Base)];
-        Fixup.push_back(std::make_pair(&DTy, TypeEntry.get()));
-        return addType(std::move(TypeEntry), DTy);
-      }
+  Mode = getBaseTraversal(DTy, Mode);
+  if (Mode == Traversal::BehindPointer) {
+    if (const auto *Base = getForwardDeclCandidate(DTy.getBaseType())) {
+      // A later use by value may still provide the full definition.
+      auto TypeEntry = std::make_unique<BTFTypeDerived>(&DTy, Tag, true);
+      FixupDerivedTypes[Base].emplace_back(&DTy, TypeEntry.get());
+      return addType(std::move(TypeEntry), DTy);
     }
   }
-
-  if (Tag == dwarf::DW_TAG_member)
-    return visitTypeEntry(DTy.getBaseType(), true, false);
 
   uint32_t TypeId;
   if (Tag == dwarf::DW_TAG_pointer_type || Tag == dwarf::DW_TAG_typedef) {
@@ -1188,19 +1182,11 @@ std::optional<uint32_t> BTFDebug::visitDerivedType(const DIDerivedType &DTy,
     return std::nullopt;
   }
 
-  visitTypeEntry(DTy.getBaseType(), CheckPointer, SeenPointer);
+  visitTypeEntry(DTy.getBaseType(), Mode);
   return TypeId;
 }
 
-/// Visit a type entry. CheckPointer is true if the type has
-/// one of its predecessors as one struct/union member. SeenPointer
-/// is true if CheckPointer is true and one of its predecessors
-/// is a pointer. The goal of CheckPointer and SeenPointer is to
-/// do pruning for struct/union types so some of these types
-/// will not be emitted in BTF and rather forward declarations
-/// will be generated.
-uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, bool CheckPointer,
-                                  bool SeenPointer) {
+uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, Traversal Mode) {
   if (!Ty)
     return 0;
   if (auto It = DIToIdMap.find(Ty); It != DIToIdMap.end()) {
@@ -1208,56 +1194,24 @@ uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, bool CheckPointer,
       return 0;
     const uint32_t TypeId = *It->second;
 
-    // To handle the case like the following:
-    //    struct t;
-    //    typedef struct t _t;
-    //    struct s1 { _t *c; };
-    //    int test1(struct s1 *arg) { ... }
-    //
-    //    struct t { int a; int b; };
-    //    struct s2 { _t c; }
-    //    int test2(struct s2 *arg) { ... }
-    //
-    // During traversing test1() argument, "_t" is recorded
-    // in DIToIdMap and a forward declaration fixup is created
-    // for "struct t" to avoid pointee type traversal.
-    //
-    // During traversing test2() argument, even if we see "_t" is
-    // already defined, we should keep moving to eventually
-    // bring in types for "struct t". Otherwise, the "struct s2"
-    // definition won't be correct.
-    //
-    // In the above, we have following debuginfo:
-    //  {ptr, struct_member} ->  typedef -> struct
-    // and BTF type for 'typedef' is generated while 'struct' may
-    // be in FixUp. But let us generalize the above to handle
-    //  {different types} -> [various derived types]+ -> another type.
-    // For example,
-    //  {func_param, struct_member} -> const -> ptr -> volatile -> struct
-    // We will traverse const/ptr/volatile which already have corresponding
-    // BTF types and generate type for 'struct' which might be in Fixup
-    // state.
-    if (!CheckPointer || !SeenPointer) {
-      if (const auto *DTy = dyn_cast<DIDerivedType>(Ty)) {
-        while (DTy) {
-          const DIType *BaseTy = DTy->getBaseType();
-          if (!BaseTy)
-            break;
-
-          if (DIToIdMap.find(BaseTy) != DIToIdMap.end()) {
-            DTy = dyn_cast<DIDerivedType>(BaseTy);
-          } else {
-            if (CheckPointer && DTy->getTag() == dwarf::DW_TAG_pointer_type &&
-                !DTy->getAnnotations()) {
-              SeenPointer = true;
-              if (IsForwardDeclCandidate(BaseTy))
-                break;
-            }
-            visitTypeEntry(BaseTy, CheckPointer, SeenPointer);
-            break;
-          }
-        }
+    // Given "typedef struct t T", visiting a member "T *p" can leave
+    // struct t pending. A later member "T value" needs the full definition.
+    // Follow cached qualifiers and typedefs up to the first unvisited base.
+    if (Mode == Traversal::BehindPointer)
+      return TypeId;
+    while (const auto *DTy = dyn_cast<DIDerivedType>(Ty)) {
+      Ty = DTy->getBaseType();
+      if (!Ty)
+        break;
+      if (auto Base = DIToIdMap.find(Ty); Base != DIToIdMap.end()) {
+        if (!Base->second)
+          break;
+        continue;
       }
+      Mode = getBaseTraversal(*DTy, Mode);
+      if (Mode != Traversal::BehindPointer || !getForwardDeclCandidate(Ty))
+        visitTypeEntry(Ty, Mode);
+      break;
     }
     return TypeId;
   }
@@ -1270,7 +1224,7 @@ uint32_t BTFDebug::visitTypeEntry(const DIType *Ty, bool CheckPointer,
   else if (const auto *CTy = dyn_cast<DICompositeType>(Ty))
     TypeId = visitCompositeType(*CTy);
   else if (const auto *DTy = dyn_cast<DIDerivedType>(Ty))
-    TypeId = visitDerivedType(*DTy, CheckPointer, SeenPointer);
+    TypeId = visitDerivedType(*DTy, Mode);
   else
     llvm_unreachable("Unknown DIType");
 

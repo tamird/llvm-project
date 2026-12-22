@@ -330,8 +330,9 @@ class BTFDebug : public DebugHandlerBase {
 
   /// IR type visiting functions.
   /// @{
-  uint32_t visitTypeEntry(const DIType *Ty, bool CheckPointer = false,
-                          bool SeenPointer = false);
+  enum class Traversal { Full, Member, BehindPointer };
+  static Traversal getBaseTraversal(const DIDerivedType &Ty, Traversal Mode);
+  uint32_t visitTypeEntry(const DIType *Ty, Traversal Mode = Traversal::Full);
   std::optional<uint32_t> visitBasicType(const DIBasicType &BTy);
   std::optional<uint32_t>
   visitSubroutineType(const DISubroutineType &STy, bool ForSubprog,
@@ -344,12 +345,9 @@ class BTFDebug : public DebugHandlerBase {
   uint32_t visitArrayType(const DICompositeType &CTy);
   std::optional<uint32_t> visitEnumType(const DICompositeType &CTy);
   std::optional<uint32_t> visitDerivedType(const DIDerivedType &DTy,
-                                           bool CheckPointer, bool SeenPointer);
+                                           Traversal Mode);
   uint32_t visitMapDefType(const DIType *Ty);
   /// @}
-
-  /// Check whether the type is a forward declaration candidate or not.
-  bool IsForwardDeclCandidate(const DIType *Base);
 
   /// Get the file content for the subprogram. Certain lines of the file
   /// later may be put into string table and referenced by line info.
