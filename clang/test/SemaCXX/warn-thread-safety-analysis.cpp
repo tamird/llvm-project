@@ -9004,3 +9004,33 @@ void testNamespaceUnion() {
 }
 
 } // namespace AnonymousMembers
+
+namespace GH50710 {
+struct Outer {
+  template <class T> struct Inner {
+    void write(Mutex *other) EXCLUSIVE_LOCKS_REQUIRED(parent->mu)
+                             EXCLUSIVE_LOCKS_REQUIRED(other) {
+      parent->value = 1;
+    }
+    void call() {
+      write(&mu); // expected-warning {{calling function 'write' requires holding mutex 'parent->mu' exclusively}} \
+                  // expected-warning {{calling function 'write' requires holding mutex 'mu' exclusively}}
+    }
+    void unguarded() {
+      local = 2; // expected-warning {{writing variable 'local' requires holding mutex 'mu' exclusively}}
+    }
+    Outer *parent;
+    int local GUARDED_BY(mu);
+    Mutex mu;
+  };
+
+  // Instantiate Inner before its attributes are parsed at the end of Outer.
+  Inner<int> early;
+  Mutex mu;
+  int value GUARDED_BY(mu);
+};
+
+template void Outer::Inner<int>::write(Mutex *);
+template void Outer::Inner<int>::call(); // expected-note {{in instantiation of member function 'GH50710::Outer::Inner<int>::call' requested here}}
+template void Outer::Inner<int>::unguarded(); // expected-note {{in instantiation of member function 'GH50710::Outer::Inner<int>::unguarded' requested here}}
+} // namespace GH50710
